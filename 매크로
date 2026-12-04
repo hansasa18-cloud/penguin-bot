@@ -1,0 +1,3989 @@
+import customtkinter as ctk
+import tkinter as tk
+import tkinter.font as tkfont
+import threading
+import time
+import cv2
+import numpy as np
+import pydirectinput
+from PIL import ImageGrab
+import sys
+import os
+import requests
+import hashlib
+import tempfile
+import subprocess
+import re
+import ctypes
+import json
+from ctypes import wintypes
+from concurrent.futures import ThreadPoolExecutor
+import math
+import wave
+from PIL import Image, ImageDraw, ImageFilter, ImageChops, ImageTk
+try:
+    import winsound
+    HAS_SOUND = True
+except ImportError:  # Windows가 아니면 소리 없이 동작
+    winsound = None
+    HAS_SOUND = False
+
+# win32gui를 이용한 게임 창 활성화
+try:
+    import win32gui
+    import win32con
+    HAS_WIN32 = True
+except ImportError:
+    HAS_WIN32 = False
+
+# ==========================================
+# [설정] 관리자 마스터 키
+# ==========================================
+MASTER_KEY = "EAWEFGVEQEFEQ"
+
+# ==========================================
+# 앱 버전 / 자동 업데이트
+# ==========================================
+APP_VERSION = "1.2.0"
+UPDATE_CHANNEL = "stable"
+
+
+# ==========================================
+# 중앙 DB (Supabase) 설정
+# ==========================================
+SUPABASE_URL = "https://loxxycaxewgkxrsuvjju.supabase.co"
+SUPABASE_PUBLISHABLE_KEY = "sb_publishable_IYBoRaAwskQsTjIr1UBLDw_VAeX8S4V"
+
+pydirectinput.PAUSE = 0.05
+
+if getattr(sys, "frozen", False):
+    CURRENT_DIR = os.path.dirname(sys.executable)
+else:
+    CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def resource_path(relative_path):
+    """PyInstaller 빌드 후에도 이미지 파일을 찾을 수 있게 처리"""
+    try:
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = CURRENT_DIR
+    return os.path.join(base_path, relative_path)
+
+
+def get_public_ip():
+    try:
+        res = requests.get('https://api.ipify.org?format=json', timeout=3)
+        if res.status_code == 200:
+            return res.json().get('ip', 'Unknown')
+    except:
+        pass
+    return '127.0.0.1'
+
+
+def format_time_str(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return "확인 불가"
+
+    if seconds == -1:
+        return "∞ 무제한 (영구권)"
+    if seconds <= 0:
+        return "❌ 만료됨"
+
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
+    minutes = (seconds % 3600) // 60
+    secs = seconds % 60
+
+    if days > 0:
+        return f"{days}일 {hours}시간 {minutes}분"
+    elif hours > 0:
+        return f"{hours}시간 {minutes}분 {secs}초"
+    return f"{minutes}분 {secs}초"
+
+# ==========================================
+# ✨ 모션 / 사운드 / 폰트 엔진 (v2)
+#  - Windows 타이머 해상도 1ms  → after() 애니메이션이 뚝뚝 끊기지 않음
+#  - 버튼 hover/press 색 트윈 + 클릭 사운드
+#  - 그라디언트 바, 링 프로그레스, 글로우 배지
+# ==========================================
+def _boost_timer_resolution():
+    """Windows 기본 타이머는 약 15.6ms 단위라 애니메이션이 계단처럼 끊김 → 1ms로 올림."""
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
+
+
+_boost_timer_resolution()
+
+RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
+
+# ---------- 폰트 (Pretendard 자동 적용) ----------
+_PRETENDARD_BASE = "orioncactus/pretendard"
+UI_FONT_FILES = {
+    "Pretendard-Regular.otf": (
+        "https://cdn.jsdelivr.net/gh/%s@v1.3.9/dist/public/static/Pretendard-Regular.otf" % _PRETENDARD_BASE,
+        "https://github.com/%s/raw/main/packages/pretendard/dist/public/static/Pretendard-Regular.otf" % _PRETENDARD_BASE,
+    ),
+    "Pretendard-Bold.otf": (
+        "https://cdn.jsdelivr.net/gh/%s@v1.3.9/dist/public/static/Pretendard-Bold.otf" % _PRETENDARD_BASE,
+        "https://github.com/%s/raw/main/packages/pretendard/dist/public/static/Pretendard-Bold.otf" % _PRETENDARD_BASE,
+    ),
+}
+
+
+def _font_dirs():
+    dirs = [os.path.join(CURRENT_DIR, "fonts")]
+    bundled = resource_path("fonts")
+    if bundled not in dirs:
+        dirs.append(bundled)
+    return dirs
+
+
+def _add_private_font(path):
+    """이 프로그램에서만 쓰는 폰트로 등록 (시스템 설치 불필요)."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.gdi32.AddFontResourceExW(ctypes.c_wchar_p(path), 0x10, 0))
+    except Exception:
+        return False
+
+
+def _download_font(fname, urls, dest_dir, fail_mark):
+    try:
+        if os.path.isfile(fail_mark) and time.time() - os.path.getmtime(fail_mark) < 6 * 3600:
+            return None  # 최근에 실패했으면 잠시 재시도 안 함 (시작 지연 방지)
+    except Exception:
+        pass
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+    except Exception:
+        return None
+    target = os.path.join(dest_dir, fname)
+    for url in urls:
+        try:
+            res = requests.get(url, timeout=(3, 8))
+            if res.status_code == 200 and len(res.content) > 100_000:
+                tmp = target + ".part"
+                with open(tmp, "wb") as f:
+                    f.write(res.content)
+                os.replace(tmp, target)
+                return target
+        except Exception:
+            continue
+    try:
+        with open(fail_mark, "w", encoding="utf-8") as f:
+            f.write(str(time.time()))
+    except Exception:
+        pass
+    return None
+
+
+def ensure_ui_fonts():
+    """fonts 폴더의 폰트를 등록. Pretendard가 없으면 처음 한 번만 내려받음.
+    직접 넣고 싶으면 fonts 폴더에 .ttf/.otf 파일을 두면 자동으로 로드됩니다."""
+    dirs = _font_dirs()
+    fail_mark = os.path.join(dirs[0], ".download_failed")
+    loaded = set()
+    for fname, urls in UI_FONT_FILES.items():
+        path = next((os.path.join(d, fname) for d in dirs
+                     if os.path.isfile(os.path.join(d, fname))), None)
+        if path is None:
+            path = _download_font(fname, urls, dirs[0], fail_mark)
+        if path and _add_private_font(path):
+            loaded.add(os.path.abspath(path))
+    for d in dirs:
+        try:
+            for name in os.listdir(d):
+                p = os.path.abspath(os.path.join(d, name))
+                if name.lower().endswith((".ttf", ".otf", ".ttc")) and p not in loaded:
+                    if _add_private_font(p):
+                        loaded.add(p)
+        except Exception:
+            pass
+    return loaded
+
+
+# ---------- 색 / 이징 ----------
+def _hex_to_rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _rgb_to_hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v)))) for v in rgb)
+
+
+def mix_hex(a, b, t):
+    ra, rb = _hex_to_rgb(a), _hex_to_rgb(b)
+    return _rgb_to_hex([ra[i] + (rb[i] - ra[i]) * t for i in range(3)])
+
+
+def resolve_color(c):
+    """(라이트, 다크) 튜플 → 현재 모드의 색 하나."""
+    if isinstance(c, (tuple, list)):
+        return c[1] if ctk.get_appearance_mode() == "Dark" else c[0]
+    return c
+
+
+def _is_hex(c):
+    return isinstance(c, str) and len(c) == 7 and c.startswith("#")
+
+
+def ease_out_cubic(t):
+    return 1 - (1 - t) ** 3
+
+
+def ease_in_out(t):
+    return t * t * (3 - 2 * t)
+
+
+ACCENT_STOPS = ["#5B7CFF", "#8B5CF6", "#22D3EE"]
+
+
+# ---------- 이미지 생성 (그라디언트 / 글로우 배지 / 링) ----------
+def _gradient_array(w, h, stops, phase=0.0, diag=0.35, cyclic=False):
+    xs = np.linspace(0.0, 1.0, max(1, w))[None, :]
+    ys = np.linspace(0.0, 1.0, h)[:, None] if h > 1 else np.zeros((1, 1))
+    if cyclic:
+        stops = list(stops) + [stops[0]]
+        t = (xs * (1 - diag) + ys * diag + phase) % 1.0
+    else:
+        t = np.clip(xs * (1 - diag) + ys * diag, 0.0, 1.0)
+    cols = np.array([_hex_to_rgb(s) for s in stops], dtype=float)
+    pos = np.linspace(0.0, 1.0, len(stops))
+    out = np.stack([np.interp(t, pos, cols[:, i]) for i in range(3)], axis=-1)
+    if out.shape[0] != h:
+        out = np.repeat(out, h, axis=0)
+    return out.astype(np.uint8)
+
+
+def make_badge_pil(size, radius, glow, stops=ACCENT_STOPS, ss=2):
+    """그라디언트 둥근 배지 + 부드러운 글로우 (논리 크기 size+2*glow, 실제 픽셀은 ss배)."""
+    S, G, R = size * ss, glow * ss, radius * ss
+    T = S + 2 * G
+    img = Image.new("RGBA", (T, T), (0, 0, 0, 0))
+
+    gl = Image.new("RGBA", (T, T), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(gl)
+    shift = int(S * 0.10)
+    gd.rounded_rectangle([G, G + shift, G + S, G + S + shift], R,
+                         fill=_hex_to_rgb(stops[1]) + (150,))
+    gl = gl.filter(ImageFilter.GaussianBlur(max(1, G * 0.5)))
+    img.alpha_composite(gl)
+
+    mask = Image.new("L", (S * 3, S * 3), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, S * 3 - 1, S * 3 - 1], R * 3, fill=255)
+    mask = mask.resize((S, S), RESAMPLE)
+
+    body = Image.fromarray(_gradient_array(S, S, stops, diag=0.6), "RGB").convert("RGBA")
+    body.putalpha(mask)
+
+    shine = Image.new("RGBA", (S, S), (255, 255, 255, 0))
+    sd = ImageDraw.Draw(shine)
+    half = max(1, S // 2)
+    for y in range(half):
+        sd.line([(0, y), (S, y)], fill=(255, 255, 255, int(38 * (1 - y / half))))
+    shine.putalpha(ImageChops.multiply(shine.getchannel("A"), mask))
+    body.alpha_composite(shine)
+
+    img.alpha_composite(body, (G, G))
+    return img, size + 2 * glow
+
+
+def make_ring_pil(size, value, dark, ss=2):
+    """그라디언트 링 프로그레스 (논리 크기 size, 실제 픽셀 size*ss). 4배 슈퍼샘플링으로 안티앨리어싱."""
+    big = size * ss * 4
+    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    th = int(big * 0.115)
+    box = [2, 2, big - 3, big - 3]
+    track = _hex_to_rgb("#2C3248" if dark else "#D8DDEE") + (255,)
+    d.arc(box, 0, 360, fill=track, width=th)
+    value = max(0.0, min(1.0, float(value)))
+    if value > 0.004:
+        sweep = 360.0 * value
+        n = max(2, int(sweep / 3) + 1)
+        cols = np.array([_hex_to_rgb(s) for s in ACCENT_STOPS], dtype=float)
+        pos = np.linspace(0, 1, len(ACCENT_STOPS))
+
+        def color_at(frac):
+            return tuple(int(np.interp(frac, pos, cols[:, i])) for i in range(3)) + (255,)
+
+        for i in range(n):
+            a0 = -90 + sweep * i / n
+            a1 = -90 + sweep * (i + 1) / n + 1.4
+            d.arc(box, a0, a1, fill=color_at(value * (i + 0.5) / n), width=th)
+        r = (big - 5) / 2 - th / 2
+        c = big / 2
+        for ang, frac in ((-90, 0.0), (-90 + sweep, value)):
+            x = c + r * math.cos(math.radians(ang))
+            y = c + r * math.sin(math.radians(ang))
+            d.ellipse([x - th / 2, y - th / 2, x + th / 2, y + th / 2], fill=color_at(frac))
+    return img.resize((size * ss, size * ss), RESAMPLE)
+
+
+# ---------- 사운드 (코드로 합성 → 임시 WAV 재생, 외부 파일 불필요) ----------
+_SR = 44100
+
+
+def _tone(f0, f1, dur, vol=0.5, decay=20.0, harm=0.0, attack=0.002):
+    n = max(8, int(_SR * dur))
+    t = np.arange(n) / _SR
+    freq = np.linspace(f0, f1, n)
+    ph = 2 * np.pi * np.cumsum(freq) / _SR
+    wave_ = np.sin(ph) + harm * np.sin(2 * ph) + harm * 0.5 * np.sin(3 * ph)
+    env = np.exp(-t * decay)
+    a = max(1, int(_SR * attack))
+    env[:a] *= np.linspace(0, 1, a)
+    return wave_ * env * vol
+
+
+def _noise(dur, vol=0.3, decay=500.0, seed=7):
+    n = max(8, int(_SR * dur))
+    t = np.arange(n) / _SR
+    x = np.random.default_rng(seed).standard_normal(n)
+    x = np.diff(x, prepend=0.0)
+    return x * np.exp(-t * decay) * vol
+
+
+def _mix(parts):
+    end = max(int(s * _SR) + len(a) for s, a in parts)
+    out = np.zeros(end)
+    for s, a in parts:
+        i = int(s * _SR)
+        out[i:i + len(a)] += a
+    return out
+
+
+def _build_sfx_bank():
+    T, N, M = _tone, _noise, _mix
+    return {
+        # 딱! — 짧은 노이즈 트랜지언트 + 급하강 톤
+        "click": M([(0, T(2100, 950, .045, .55, 75, .25)), (0, N(.008, .35, 420))]),
+        "tab": M([(0, T(1500, 2300, .06, .40, 55, .15)), (0, N(.005, .15, 600))]),
+        "tick": M([(0, T(2600, 2400, .02, .22, 200))]),
+        "on": M([(0, T(800, 1500, .09, .45, 38, .2))]),
+        "off": M([(0, T(1500, 780, .09, .45, 38, .2))]),
+        "deny": M([(0, T(210, 170, .11, .5, 22, .8)), (.09, T(190, 150, .14, .5, 18, .8))]),
+        "error": M([(0, T(320, 200, .13, .55, 16, .9)), (.12, T(260, 150, .20, .55, 12, .9))]),
+        "success": M([(i * .07, T(f, f, .24, .36, 14, .2))
+                      for i, f in enumerate((1046.5, 1318.5, 1568.0, 2093.0))]),
+        "start": M([(0, T(420, 1100, .16, .5, 7, .3)), (.10, T(900, 1800, .18, .4, 8, .2)),
+                    (.20, T(1568, 1568, .30, .35, 10, .2))]),
+        "stop": M([(0, T(1100, 380, .22, .5, 9, .3)), (.12, T(700, 260, .25, .4, 9, .3))]),
+        "pause": M([(0, T(1200, 1200, .07, .4, 30)), (.08, T(800, 800, .10, .4, 25))]),
+        "resume": M([(0, T(800, 800, .07, .4, 30)), (.08, T(1200, 1200, .10, .4, 25))]),
+        "coin": M([(0, T(1318, 1318, .07, .45, 10, .5)), (.07, T(1760, 1760, .30, .45, 9, .5))]),
+        "fanfare": M([(i * .10, T(f, f, .55, .30, 5, .3))
+                      for i, f in enumerate((523.3, 659.3, 784.0, 1046.5, 1318.5))]),
+    }
+
+
+def _write_wav(path, x, volume=0.85):
+    x = np.asarray(x, dtype=np.float64)
+    peak = float(np.max(np.abs(x))) or 1.0
+    x = x / max(1.0, peak / 0.9) * volume
+    fade = min(len(x), int(_SR * 0.006))
+    if fade > 0:
+        x[-fade:] *= np.linspace(1, 0, fade)
+    data = (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(_SR)
+        wf.writeframes(data)
+
+
+class Sfx:
+    def __init__(self):
+        self.enabled = True
+        self.paths = {}
+        self._last = {}
+        self.dir = os.path.join(tempfile.gettempdir(), "fc_macro_sfx_v2")
+        if HAS_SOUND:
+            threading.Thread(target=self._build, daemon=True).start()
+
+    def _build(self):
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            for name, samples in _build_sfx_bank().items():
+                path = os.path.join(self.dir, name + ".wav")
+                try:
+                    _write_wav(path, samples)
+                    self.paths[name] = path
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def play(self, name):
+        if not (self.enabled and HAS_SOUND):
+            return
+        path = self.paths.get(name)
+        if not path:
+            return
+        now = time.perf_counter()
+        if now - self._last.get(name, 0.0) < 0.03:
+            return
+        self._last[name] = now
+        try:
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except Exception:
+            pass
+
+
+SFX = Sfx()
+
+
+# ---------- 위젯 ----------
+class GradientBar(tk.Canvas):
+    """흐르는 그라디언트 줄. 매크로 실행 중에는 CPU 아끼려고 멈춤."""
+
+    def __init__(self, master, height=3, stops=ACCENT_STOPS, speed=0.05, active_fn=None, **kw):
+        super().__init__(master, height=height, highlightthickness=0, bd=0,
+                         bg=stops[0], **kw)
+        self._stops = list(stops)
+        self._speed = speed
+        self._phase = 0.0
+        self._active_fn = active_fn
+        self._img = None
+        self._item = None
+        self._last_w = 0
+        self.bind("<Configure>", lambda e: self._render(force=True), add="+")
+        self.after(60, self._loop)
+
+    def _render(self, force=False):
+        try:
+            w, h = int(self.winfo_width()), int(self.winfo_height())
+            if w < 4 or h < 1:
+                return
+            arr = _gradient_array(w, h, self._stops, phase=self._phase, diag=0.0, cyclic=True)
+            self._img = ImageTk.PhotoImage(Image.fromarray(arr, "RGB"))
+            if self._item is None:
+                self._item = self.create_image(0, 0, anchor="nw", image=self._img)
+            else:
+                self.itemconfigure(self._item, image=self._img)
+        except Exception:
+            pass
+
+    def _loop(self):
+        try:
+            if not self.winfo_exists():
+                return
+            if self._active_fn is None or self._active_fn():
+                self._phase = (self._phase + self._speed * 0.06) % 1.0
+                self._render()
+            self.after(60, self._loop)
+        except Exception:
+            pass
+
+
+class SmoothProgress(ctk.CTkProgressBar):
+    """set()을 부르면 값이 쭉— 이어지며 차오르는 프로그레스 바."""
+
+    def __init__(self, *args, **kwargs):
+        self._shown = 0.0
+        self._from = 0.0
+        self._to = 0.0
+        self._t0 = 0.0
+        self._fx_job = None
+        super().__init__(*args, **kwargs)
+
+    def set(self, value, instant=False, **kw):
+        try:
+            value = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            return
+        if instant:
+            self._cancel()
+            self._shown = value
+            super().set(value)
+            return
+        self._from, self._to, self._t0 = self._shown, value, time.perf_counter()
+        if self._fx_job is None:
+            self._tick()
+
+    def _cancel(self):
+        if self._fx_job is not None:
+            try:
+                self.after_cancel(self._fx_job)
+            except Exception:
+                pass
+            self._fx_job = None
+
+    def _tick(self):
+        self._fx_job = None
+        try:
+            if not self.winfo_exists():
+                return
+            p = min(1.0, (time.perf_counter() - self._t0) / 0.45)
+            self._shown = self._from + (self._to - self._from) * ease_out_cubic(p)
+            ctk.CTkProgressBar.set(self, self._shown)
+            if p < 1.0:
+                self._fx_job = self.after(16, self._tick)
+        except Exception:
+            self._fx_job = None
+
+    def destroy(self):
+        self._cancel()
+        super().destroy()
+
+
+class FancyButton(ctk.CTkButton):
+    """hover/press 색이 부드럽게 변하고 누를 때 '딱' 소리가 나는 버튼."""
+
+    def __init__(self, master, *args, sfx="click", **kwargs):
+        self._fx_sfx = sfx
+        self._fx_hover = False
+        self._fx_pressed = False
+        self._fx_job = None
+        self._fx_sched = None
+        self._fx_cur = None
+        self._rest_fg = kwargs.get("fg_color")
+        self._rest_hv = kwargs.get("hover_color")
+        kwargs["hover"] = False  # 기본 hover(즉시 변경) 대신 트윈 사용
+        super().__init__(master, *args, **kwargs)
+        if self._rest_fg is None:
+            self._rest_fg = self._fg_color
+        if self._rest_hv is None:
+            self._rest_hv = self._hover_color
+        self._fx_shown = self._rest_fg
+        self.bind("<Enter>", self._fx_enter, add="+")
+        self.bind("<Leave>", self._fx_leave, add="+")
+        self.bind("<ButtonPress-1>", self._fx_press, add="+")
+        self.bind("<ButtonRelease-1>", self._fx_release, add="+")
+
+    # ----- 색 계산 -----
+    def _fx_bg(self):
+        w = self.master
+        for _ in range(8):
+            try:
+                c = resolve_color(w.cget("fg_color"))
+                if _is_hex(c):
+                    return c
+                w = w.master
+            except Exception:
+                break
+        return "#000000"
+
+    def _fx_hex(self, c):
+        c = resolve_color(c)
+        if c == "transparent":
+            return self._fx_bg()
+        return c if _is_hex(c) else None
+
+    def _fx_enabled(self):
+        try:
+            return str(self.cget("state")) != "disabled"
+        except Exception:
+            return True
+
+    # ----- 이벤트 -----
+    def _fx_schedule(self):
+        if self._fx_sched is not None:
+            try:
+                self.after_cancel(self._fx_sched)
+            except Exception:
+                pass
+        try:
+            self._fx_sched = self.after(14, self._fx_apply)
+        except Exception:
+            self._fx_sched = None
+
+    def _fx_enter(self, e=None):
+        self._fx_hover = True
+        self._fx_schedule()
+
+    def _fx_leave(self, e=None):
+        self._fx_hover = False
+        self._fx_schedule()
+
+    def _fx_press(self, e=None):
+        if not self._fx_enabled():
+            SFX.play("deny")
+            return
+        self._fx_pressed = True
+        if self._fx_sfx:
+            SFX.play(self._fx_sfx)
+        self._fx_apply()
+
+    def _fx_release(self, e=None):
+        self._fx_pressed = False
+        self._fx_schedule()
+
+    def _fx_apply(self):
+        self._fx_sched = None
+        try:
+            if not self.winfo_exists() or not self._fx_enabled():
+                return
+        except Exception:
+            return
+        if not self._fx_hover:
+            self._fx_pressed = False
+        rest = self._fx_hex(self._rest_fg)
+        if rest is None:
+            return
+        hv = self._fx_hex(self._rest_hv) or mix_hex(rest, "#FFFFFF", 0.14)
+        if self._fx_pressed:
+            self._fx_tween(mix_hex(hv, "#000000", 0.22), 0.05, None)
+        elif self._fx_hover:
+            self._fx_tween(hv, 0.14, self._rest_hv if self._rest_hv is not None else hv)
+        else:
+            self._fx_tween(rest, 0.22, self._rest_fg)
+
+    # ----- 트윈 -----
+    def _fx_cancel(self):
+        if self._fx_job is not None:
+            try:
+                self.after_cancel(self._fx_job)
+            except Exception:
+                pass
+            self._fx_job = None
+
+    def _fx_finish(self, final, target):
+        if final is not None:
+            ctk.CTkButton.configure(self, fg_color=final)
+            self._fx_shown = final
+            self._fx_cur = None
+        else:
+            ctk.CTkButton.configure(self, fg_color=target)
+            self._fx_cur = target
+
+    def _fx_tween(self, target, dur, final):
+        self._fx_cancel()
+        start = self._fx_cur or self._fx_hex(self._fx_shown) or target
+        if start == target:
+            self._fx_finish(final, target)
+            return
+        t0 = time.perf_counter()
+
+        def step():
+            self._fx_job = None
+            try:
+                if not self.winfo_exists():
+                    return
+                p = min(1.0, (time.perf_counter() - t0) / dur)
+                if p >= 1.0:
+                    self._fx_finish(final, target)
+                    return
+                color = mix_hex(start, target, ease_out_cubic(p))
+                self._fx_cur = color
+                ctk.CTkButton.configure(self, fg_color=color)
+                self._fx_job = self.after(10, step)
+            except Exception:
+                self._fx_job = None
+
+        step()
+
+    # ----- CTkButton 연동 -----
+    def configure(self, require_redraw=False, **kwargs):
+        touched = False
+        if "fg_color" in kwargs:
+            self._rest_fg = kwargs["fg_color"]
+            touched = True
+        if "hover_color" in kwargs:
+            self._rest_hv = kwargs["hover_color"]
+        if touched:
+            self._fx_cancel()
+            self._fx_cur = None
+            self._fx_shown = self._rest_fg
+        elif "state" in kwargs:
+            self._fx_cancel()
+        if "hover" in kwargs:
+            kwargs["hover"] = False
+        super().configure(require_redraw=require_redraw, **kwargs)
+
+    def destroy(self):
+        self._fx_cancel()
+        if self._fx_sched is not None:
+            try:
+                self.after_cancel(self._fx_sched)
+            except Exception:
+                pass
+        super().destroy()
+
+
+
+# ==========================================
+# 디자인 시스템 — 모든 색은 (라이트, 다크) 튜플
+# CTk가 모드 전환 때 알아서 바꿔 주므로 글씨색/배경색이 어긋나지 않음.
+# ==========================================
+PAL = {
+    "window":        ("#EDEFF8", "#06070C"),
+    "surface":       ("#FFFFFF", "#0E1018"),
+    "raised":        ("#F2F4FB", "#161926"),
+    "field":         ("#FFFFFF", "#1B1F2E"),
+    "border":        ("#DFE3F1", "#262B3F"),
+    "track":         ("#D8DDEE", "#2C3248"),
+    "text":          ("#10121B", "#F4F6FF"),
+    "muted":         ("#667089", "#8E96B3"),
+    "primary":       ("#4B6BFF", "#5B7CFF"),
+    "primary_hover": ("#3A56DB", "#7792FF"),
+    "on_primary":    ("#FFFFFF", "#FFFFFF"),
+    "accent2":       ("#7C4DFF", "#8B5CF6"),
+    "accent3":       ("#12B5E0", "#22D3EE"),
+    "danger":        ("#E5484D", "#E0484F"),
+    "danger_hover":  ("#C93A3F", "#F2646A"),
+    "ok_btn":        ("#1F9D63", "#22A06B"),
+    "ok_btn_hover":  ("#188352", "#2DB87C"),
+}
+COL_OK = ("#14854F", "#4ADE9A")
+COL_WARN = ("#B45309", "#FBBF24")
+COL_ERR = ("#D1343A", "#FF7A80")
+COL_INFO = ("#2457E6", "#7FA8FF")
+
+# 로그창 색 (라이트/다크 둘 다에서 읽히는 중간 톤)
+LOG_COLORS = {"ts": "#7C86A2", "ok": "#10B981", "warn": "#D97706", "err": "#E11D48", "info": "#4C7DFF"}
+
+PILL = {
+    "idle":    ("● 대기 중",  ("#E6E9F2", "#262633"), PAL["muted"]),
+    "run":     ("● 실행 중",  ("#DDF5E8", "#123222"), COL_OK),
+    "pause":   ("● 일시정지", ("#FDF0D4", "#3A2B0A"), COL_WARN),
+    "stopped": ("● 정지됨",   ("#FBE3E4", "#3A1A1D"), COL_ERR),
+}
+
+
+def btn_style(kind):
+    """(fg, hover, text) 색 조합."""
+    return {
+        "primary": (PAL["primary"], PAL["primary_hover"], PAL["on_primary"]),
+        "ghost":   (PAL["raised"], PAL["track"], PAL["text"]),
+        "danger":  (PAL["danger"], PAL["danger_hover"], "#FFFFFF"),
+        "ok":      (PAL["ok_btn"], PAL["ok_btn_hover"], "#FFFFFF"),
+    }[kind]
+
+
+class SegTabs(ctk.CTkFrame):
+    """탭별 글씨색을 직접 제어하는 iOS 스타일 세그먼트 탭.
+    (CTkTabview는 선택/비선택 탭이 같은 글씨색을 써서 한쪽이 안 보였음)"""
+
+    def __init__(self, master, font=None):
+        super().__init__(master, fg_color="transparent")
+        self._font = font
+        self._bar = ctk.CTkFrame(self, fg_color=PAL["field"], corner_radius=14,
+                                 border_width=1, border_color=PAL["border"])
+        self._bar.pack(fill="x")
+        self._body = ctk.CTkFrame(self, fg_color="transparent")
+        self._body.pack(fill="both", expand=True, pady=(10, 0))
+        self._tabs = {}
+        self._current = None
+
+    def add(self, name):
+        btn = FancyButton(
+            self._bar, text=name, height=36, corner_radius=14, font=self._font, sfx="tab",
+            fg_color="transparent", hover_color=PAL["track"], text_color=PAL["muted"],
+            command=lambda n=name: self.set(n)
+        )
+        btn.pack(side="left", expand=True, fill="x", padx=3, pady=3)
+        frame = ctk.CTkFrame(self._body, fg_color="transparent")
+        self._tabs[name] = (btn, frame)
+        if self._current is None:
+            self.set(name)
+        return frame
+
+    def set(self, name):
+        for n, (btn, frame) in self._tabs.items():
+            if n == name:
+                btn.configure(fg_color=PAL["primary"], hover_color=PAL["primary_hover"],
+                              text_color=PAL["on_primary"])
+                frame.pack(fill="both", expand=True)
+            else:
+                btn.configure(fg_color="transparent", hover_color=PAL["track"],
+                              text_color=PAL["muted"])
+                frame.pack_forget()
+        self._current = name
+
+    def get(self):
+        return self._current
+
+# ==========================================
+# 통합 데이터베이스 (기존 기능 유지)
+# ==========================================
+class DatabaseManager:
+    """Supabase REST/RPC 중앙 DB 전용 관리자."""
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.current_username = None
+        self.admin_session = False
+        self.last_error = ""
+        self.config_error = (
+            "YOUR_PROJECT_REF" in SUPABASE_URL
+            or "YOUR_SUPABASE_PUBLISHABLE_KEY" in SUPABASE_PUBLISHABLE_KEY
+        )
+
+    def _headers(self):
+        return {
+            "apikey": SUPABASE_PUBLISHABLE_KEY,
+            "Authorization": f"Bearer {SUPABASE_PUBLISHABLE_KEY}",
+            "Content-Type": "application/json",
+        }
+
+    def _rpc(self, function_name, payload, timeout=8):
+        if self.config_error:
+            self.last_error = "중앙 DB 설정이 필요합니다."
+            return False, {
+                "message": "중앙 DB 설정이 필요합니다. SUPABASE_URL과 SUPABASE_PUBLISHABLE_KEY를 입력하세요."
+            }
+
+        try:
+            res = requests.post(
+                SUPABASE_URL.rstrip("/") + f"/rest/v1/rpc/{function_name}",
+                headers=self._headers(),
+                json=payload,
+                timeout=timeout,
+            )
+
+            try:
+                data = res.json()
+            except Exception:
+                data = {"message": res.text or f"HTTP {res.status_code}"}
+
+            if not res.ok:
+                if isinstance(data, dict):
+                    msg = (
+                        data.get("message")
+                        or data.get("hint")
+                        or data.get("details")
+                        or str(data)
+                    )
+                else:
+                    msg = str(data)
+                self.last_error = f"{function_name}: {msg}"
+                return False, {"message": msg}
+
+            self.last_error = ""
+            return True, data
+
+        except requests.Timeout:
+            msg = f"{function_name}: 요청 시간 초과"
+            self.last_error = msg
+            return False, {"message": msg}
+        except requests.RequestException as e:
+            msg = f"중앙 DB 연결 실패: {e}"
+            self.last_error = msg
+            return False, {"message": msg}
+        except Exception as e:
+            msg = f"DB 오류: {e}"
+            self.last_error = msg
+            return False, {"message": msg}
+
+    def load_db(self):
+        with self.lock:
+            if self.admin_session:
+                def get_users():
+                    return self._rpc(
+                        "admin_list_users",
+                        {"p_admin_key": MASTER_KEY},
+                        timeout=8
+                    )
+
+                def get_licenses():
+                    return self._rpc(
+                        "admin_list_licenses",
+                        {"p_admin_key": MASTER_KEY},
+                        timeout=8
+                    )
+
+                # 두 RPC를 병렬로 받아 관리자 새로고침 지연을 줄임.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fu = pool.submit(get_users)
+                    fl = pool.submit(get_licenses)
+                    ok_u, users = fu.result()
+                    ok_l, licenses = fl.result()
+
+                if not ok_u or not ok_l:
+                    # 네트워크 오류 때 빈 목록으로 렌더링해 기존 버튼이
+                    # 전부 사라지는 현상을 막기 위해 None을 반환.
+                    errors = []
+                    if not ok_u:
+                        msg = (
+                            users.get("message", "유저 목록 조회 실패")
+                            if isinstance(users, dict)
+                            else str(users)
+                        )
+                        errors.append(f"유저 목록: {msg}")
+                    if not ok_l:
+                        msg = (
+                            licenses.get("message", "라이선스 목록 조회 실패")
+                            if isinstance(licenses, dict)
+                            else str(licenses)
+                        )
+                        errors.append(f"라이선스 목록: {msg}")
+                    self.last_error = " / ".join(errors)
+                    return None
+
+                users = users if isinstance(users, list) else []
+                licenses = licenses if isinstance(licenses, list) else []
+
+                return {
+                    "users": {
+                        u["username"]: u
+                        for u in users
+                        if isinstance(u, dict) and u.get("username")
+                    },
+                    "licenses": {
+                        l["code"]: l
+                        for l in licenses
+                        if isinstance(l, dict) and l.get("code")
+                    },
+                }
+
+            if self.current_username:
+                user = self.get_user(self.current_username)
+                if user:
+                    return {
+                        "users": {self.current_username: user},
+                        "licenses": {}
+                    }
+            return {"users": {}, "licenses": {}}
+
+    def register_user(self, username, password, user_ip):
+        ok, data = self._rpc("register_user", {
+            "p_username": username.strip(), "p_password": password, "p_ip": user_ip
+        })
+        if not ok:
+            return False, data.get("message", "회원가입에 실패했습니다.")
+        return bool(data.get("ok")), data.get("message", "회원가입 처리 완료")
+
+    def login_user(self, username, password, user_ip):
+        ok, data = self._rpc("login_user", {
+            "p_username": username.strip(), "p_password": password, "p_ip": user_ip
+        })
+        if not ok:
+            return False, data.get("message", "로그인에 실패했습니다.")
+        if data.get("ok"):
+            self.current_username = username.strip()
+            self.admin_session = bool(data.get("is_admin", False))
+            return True, data.get("message", "로그인 성공!")
+        return False, data.get("message", "로그인에 실패했습니다.")
+
+    def logout_user(self):
+        if self.current_username:
+            self._rpc("logout_user", {"p_username": self.current_username})
+        self.current_username = None
+        self.admin_session = False
+
+    def get_user(self, username=None):
+        username = username or self.current_username
+        if not username:
+            return {}
+        ok, data = self._rpc("get_user", {"p_username": username})
+        return data if ok and isinstance(data, dict) else {}
+
+    def generate_license(self, duration_type):
+        ok, data = self._rpc("generate_license", {
+            "p_admin_key": MASTER_KEY, "p_duration_type": duration_type
+        })
+        return data.get("code") if ok and isinstance(data, dict) else None
+
+    def redeem_license(self, username, key, user_ip):
+        ok, data = self._rpc("redeem_license", {
+            "p_username": username, "p_key": key.strip(), "p_ip": user_ip,
+            "p_master_key": MASTER_KEY
+        })
+        if not ok:
+            return False, data.get("message", "라이선스 처리에 실패했습니다.")
+        if data.get("is_admin"):
+            self.admin_session = True
+        return bool(data.get("ok")), data.get("message", "라이선스 처리 완료")
+
+    def admin_add_time(self, username, minutes):
+        ok, data = self._rpc("admin_add_time", {
+            "p_admin_key": MASTER_KEY,
+            "p_username": username,
+            "p_minutes": int(minutes),
+        })
+        if not isinstance(data, dict):
+            data = {}
+        return bool(ok and data.get("ok")), data.get(
+            "message",
+            "시간 충전에 실패했습니다."
+        )
+
+    def admin_kick_user(self, username):
+        ok, data = self._rpc("admin_kick_user", {
+            "p_admin_key": MASTER_KEY,
+            "p_username": username,
+        })
+        if not isinstance(data, dict):
+            data = {}
+        return bool(ok and data.get("ok")), data.get(
+            "message",
+            "KICK 처리에 실패했습니다."
+        )
+
+    def admin_delete_user(self, username):
+        ok, data = self._rpc("admin_delete_user", {
+            "p_admin_key": MASTER_KEY,
+            "p_username": username,
+        })
+        if not isinstance(data, dict):
+            data = {}
+        return bool(ok and data.get("ok")), data.get(
+            "message",
+            "계정 삭제에 실패했습니다."
+        )
+
+    def admin_delete_license(self, code):
+        ok, data = self._rpc("admin_delete_license", {
+            "p_admin_key": MASTER_KEY,
+            "p_code": code,
+        })
+        if not isinstance(data, dict):
+            data = {}
+        return bool(ok and data.get("ok")), data.get(
+            "message",
+            "라이선스 삭제에 실패했습니다."
+        )
+
+    def get_latest_update(self, channel=UPDATE_CHANNEL):
+        ok, data = self._rpc(
+            "get_latest_update",
+            {"p_channel": channel},
+            timeout=6
+        )
+        if not ok:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def heartbeat(self, username, is_macro_running):
+        ok, data = self._rpc("heartbeat", {
+            "p_username": username, "p_is_macro_running": bool(is_macro_running)
+        }, timeout=5)
+        return data if ok and isinstance(data, dict) else None
+
+
+# ==========================================
+# 통합 앱
+# ==========================================
+class MacroApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+
+        self.db_mgr = DatabaseManager()
+        self.user_ip = get_public_ip()
+
+        self.username = None
+        self.running = False
+        self.current_match = 0
+        self.target_match = 0
+        self.shutdown_timer = None
+        self.shutdown_seconds = 0
+        self.shutdown_deadline = 0.0
+        self.shutdown_countdown_job = None
+
+        # Supabase 값은 백그라운드 스레드에서 받아와 캐시합니다.
+        # GUI 스레드에서 네트워크 요청을 하지 않아 버튼 클릭이 덜 끊깁니다.
+        self.cached_remaining_seconds = None
+        self.admin_refresh_job = None
+        self.admin_refresh_inflight = False
+        self.admin_refresh_pending = False
+        self.admin_refresh_request_id = 0
+        self.ui_generation = 0
+        self.admin_action_inflight = False
+        self.user_button_status_colors = {}
+        self.license_button_status_colors = {}
+
+        # 전역 단축키: 창 숨기기 / 보이기
+        self.hotkey_mod_name = "Ctrl + Alt"
+        self.hotkey_key_name = "H"
+        self.hotkey_thread = None
+        self.hotkey_thread_running = False
+        self.hotkey_registered = False
+
+        # 매크로 중복 스레드 방지 / 이미지 템플릿 캐시
+        self.macro_run_id = 0
+        self.template_cache = {}
+
+        # 자동 업데이트 상태
+        self.update_check_inflight = False
+        self.update_download_inflight = False
+        self.update_info = None
+
+        # 일시정지 / 경과 시간 / 컴팩트 뷰 상태
+        self.paused = False
+        self.paused_total = 0.0
+        self.pause_started = 0.0
+        self.last_elapsed = 0
+        self.macro_started_at = 0.0
+        self.run_stats_gen = 0
+        self.compact_mode = False
+        self._anim_gen = 0
+        self._saved_rect = None
+        self._main_min = (900, 780)
+        self.settings = {}
+
+        # 타이머 스레드 중복 실행 방지
+        self.timer_thread_running = False
+
+        self.title("FC ONLINE MACRO PRO")
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+        self.theme_file = os.path.join(CURRENT_DIR, "ui_settings.json")
+        self.current_theme = self._load_theme()
+        SFX.enabled = bool(self.settings.get("sound", True))
+
+        self._font_cache = {}
+        self._img_cache = {}
+        self._fade_gen = 0
+        self._screen_gen = 0
+        self._pulse_gen = 0
+        self._ring_gen = 0
+        self._ring_value = 0.0
+        self._last_status = None
+        try:
+            available_fonts = set(tkfont.families())
+            self.theme_font = next((name for name in (
+                "Pretendard", "Pretendard Variable", "SUIT", "SUIT Variable", "Spoqa Han Sans Neo",
+                "Noto Sans KR", "G마켓 산스 TTF", "나눔스퀘어라운드", "맑은 고딕") if name in available_fonts), "맑은 고딕")
+            self.mono_font = next((name for name in (
+                "Cascadia Mono", "JetBrains Mono", "D2Coding", "Consolas") if name in available_fonts), "Consolas")
+        except Exception:
+            self.theme_font = "맑은 고딕"
+            self.mono_font = "Consolas"
+
+        try:
+            self.attributes("-alpha", 0.0)  # 첫 화면은 다 그려진 뒤 부드럽게 페이드 인
+        except Exception:
+            pass
+        self.show_login_frame()
+
+    # ==========================================
+    # 설정 / 테마 / 공용 UI 헬퍼
+    # ==========================================
+    def _load_theme(self):
+        self.settings = {}
+        try:
+            with open(self.theme_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.settings = data
+        except Exception:
+            pass
+        mod = self.settings.get("hotkey_mod")
+        key = self.settings.get("hotkey_key")
+        if mod in ("Ctrl + Alt", "Ctrl + Shift", "Alt + Shift"):
+            self.hotkey_mod_name = mod
+        if isinstance(key, str) and len(key) == 1 and key.isalnum():
+            self.hotkey_key_name = key.upper()
+        value = self.settings.get("theme", "dark")
+        return value if value in ("dark", "light") else "dark"
+
+    def _save_settings(self):
+        try:
+            with open(self.theme_file, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _save_theme(self):
+        self.settings["theme"] = self.current_theme
+        self._save_settings()
+
+    def _save_run_settings(self):
+        """목표 판수 / 자동 종료 / 항상 위 / 단축키를 저장."""
+        try:
+            if hasattr(self, "ent_match") and self._widget_exists(self.ent_match):
+                self.settings["target"] = self.ent_match.get().strip()
+            if hasattr(self, "ent_shutdown_hour") and self._widget_exists(self.ent_shutdown_hour):
+                self.settings["shutdown_hour"] = self.ent_shutdown_hour.get().strip()
+            if hasattr(self, "ent_shutdown_minute") and self._widget_exists(self.ent_shutdown_minute):
+                self.settings["shutdown_minute"] = self.ent_shutdown_minute.get().strip()
+            if hasattr(self, "topmost_var"):
+                self.settings["topmost"] = bool(self.topmost_var.get())
+            self.settings["hotkey_mod"] = self.hotkey_mod_name
+            self.settings["hotkey_key"] = self.hotkey_key_name
+            self._save_settings()
+        except Exception:
+            pass
+
+    def toggle_theme(self):
+        self.current_theme = "light" if self.current_theme == "dark" else "dark"
+        self._save_theme()
+
+        def swap():
+            self.apply_theme()
+            try:
+                self.update_idletasks()
+            except Exception:
+                pass
+            self._fade(1.0, 0.22)
+
+        # 전체 위젯이 다시 칠해지는 순간(약간 끊김)을 살짝 어둡게 가려서 부드럽게 보이게 함
+        self._fade(0.12, 0.09, on_done=swap)
+
+    def _sound_btn_text(self):
+        return "🔊" if SFX.enabled else "🔇"
+
+    def toggle_sound(self):
+        SFX.enabled = not SFX.enabled
+        self.settings["sound"] = SFX.enabled
+        self._save_settings()
+        for name in ("btn_sound_login", "btn_sound_main"):
+            self._cfg(name, text=self._sound_btn_text())
+        if SFX.enabled:
+            SFX.play("on")
+
+    def _theme_palette(self):
+        return PAL
+
+    def _theme_btn_text(self):
+        return "☀ 라이트" if self.current_theme == "dark" else "☾ 다크"
+
+    def apply_theme(self, root=None):
+        """모든 색이 (라이트, 다크) 튜플이라 모드만 바꾸면 전체가 한 번에 바뀝니다."""
+        try:
+            ctk.set_appearance_mode(self.current_theme)
+        except Exception:
+            pass
+        for target in (self, root):
+            if target is None:
+                continue
+            try:
+                target.configure(fg_color=PAL["window"])
+            except Exception:
+                pass
+        for name in ("btn_theme_login", "btn_theme_main"):
+            self._cfg(name, text=self._theme_btn_text())
+
+    def F(self, size=13, weight="normal"):
+        key = (size, weight)
+        font = self._font_cache.get(key)
+        if font is None:
+            font = ctk.CTkFont(family=self.theme_font, size=size, weight=weight)
+            self._font_cache[key] = font
+        return font
+
+    def _cfg(self, name, **kw):
+        """위젯이 아직 살아 있을 때만 안전하게 configure."""
+        w = getattr(self, name, None)
+        if w is None:
+            return
+        try:
+            if w.winfo_exists():
+                try:  # 이미 같은 값이면 다시 그리지 않음 (불필요한 깜빡임/끊김 방지)
+                    if kw and all(w.cget(k) == v for k, v in kw.items()):
+                        return
+                except Exception:
+                    pass
+                w.configure(**kw)
+        except Exception:
+            pass
+
+    def _lbl(self, parent, text, size=12, weight="normal", color="text", **kw):
+        return ctk.CTkLabel(parent, text=text, font=self.F(size, weight),
+                            text_color=PAL.get(color, color), **kw)
+
+    def _card(self, parent, raised=False, radius=20):
+        return ctk.CTkFrame(parent, corner_radius=radius,
+                            fg_color=PAL["raised" if raised else "surface"],
+                            border_width=1, border_color=PAL["border"])
+
+    def _btn(self, parent, text, command=None, kind="primary", **kw):
+        fg, hv, tc = btn_style(kind)
+        kw.setdefault("height", 40)
+        kw.setdefault("corner_radius", 20)
+        kw.setdefault("font", self.F(12, "bold"))
+        return FancyButton(parent, text=text, command=command, fg_color=fg,
+                           hover_color=hv, text_color=tc,
+                           text_color_disabled=PAL["muted"], **kw)
+
+    def _entry(self, parent, placeholder="", **kw):
+        kw.setdefault("height", 44)
+        kw.setdefault("corner_radius", 12)
+        kw.setdefault("font", self.F(13))
+        entry = ctk.CTkEntry(parent, placeholder_text=placeholder, border_width=1,
+                             fg_color=PAL["field"], border_color=PAL["border"],
+                             text_color=PAL["text"], placeholder_text_color=PAL["muted"], **kw)
+        try:  # 포커스되면 테두리가 파랗게 빛남
+            entry.bind("<FocusIn>", lambda e, w=entry: w.configure(border_color=PAL["primary"], border_width=2), add="+")
+            entry.bind("<FocusOut>", lambda e, w=entry: w.configure(border_color=PAL["border"], border_width=1), add="+")
+        except Exception:
+            pass
+        return entry
+
+    def _menu(self, parent, values, **kw):
+        kw.setdefault("height", 36)
+        kw.setdefault("corner_radius", 14)
+        kw.setdefault("command", lambda v: SFX.play("tab"))
+        return ctk.CTkOptionMenu(
+            parent, values=values, font=self.F(12), dropdown_font=self.F(12),
+            fg_color=PAL["field"], button_color=PAL["primary"],
+            button_hover_color=PAL["primary_hover"], text_color=PAL["text"],
+            dropdown_fg_color=PAL["surface"], dropdown_text_color=PAL["text"],
+            dropdown_hover_color=PAL["track"], **kw)
+
+    def _set_enabled(self, btn, enabled, kind="primary"):
+        """버튼 활성/비활성 — 비활성일 때도 글씨가 또렷하게 보이도록 색을 같이 바꿈."""
+        fg, hv, tc = btn_style(kind)
+        try:
+            if enabled:
+                btn.configure(state="normal", fg_color=fg, hover_color=hv, text_color=tc)
+            else:
+                btn.configure(state="disabled", fg_color=PAL["track"], hover_color=PAL["track"],
+                              text_color_disabled=PAL["muted"])
+        except Exception:
+            pass
+
+    def _set_entry(self, entry, value):
+        try:
+            if str(entry.cget("state")) == "disabled":
+                return
+            entry.delete(0, "end")
+            entry.insert(0, str(value))
+        except Exception:
+            pass
+
+    def _set_status(self, kind):
+        text, bg, fg = PILL[kind]
+        self._cfg("lbl_status", text=text, fg_color=bg, text_color=fg)
+        prev = self._last_status
+        self._last_status = kind
+        if prev == kind:
+            return
+        if kind == "run":
+            SFX.play("resume" if prev == "pause" else "start")
+            self._start_pulse()
+        elif kind == "pause":
+            SFX.play("pause")
+        elif kind == "stopped":
+            finished = self.target_match > 0 and self.current_match >= self.target_match
+            if not finished:  # 목표 달성이면 팡파레가 이미 울림
+                SFX.play("stop")
+
+    # ---------- 화면 크기 / 위치 (DPI 배율 보정) ----------
+    def _get_scale(self):
+        try:
+            return float(self._get_window_scaling())
+        except Exception:
+            return 1.0
+
+    def _screen_limits(self):
+        s = self._get_scale()
+        try:
+            return int(self.winfo_screenwidth() / s) - 40, int(self.winfo_screenheight() / s) - 90
+        except Exception:
+            return 1200, 780
+
+    def _center_window(self, w, h):
+        s = self._get_scale()
+        try:
+            x = max(0, int((self.winfo_screenwidth() - w * s) / 2))
+            y = max(0, int((self.winfo_screenheight() - h * s) / 2) - 20)
+            self.geometry(f"{int(w)}x{int(h)}+{x}+{y}")
+        except Exception:
+            self.geometry(f"{int(w)}x{int(h)}")
+
+    def clear_window(self):
+        # 이전 화면에서 출발한 비동기 콜백을 무효화.
+        self.ui_generation += 1
+        self._anim_gen += 1
+        self.run_stats_gen += 1
+        self.admin_refresh_request_id += 1
+
+        for widget in self.winfo_children():
+            widget.destroy()
+
+        if self.admin_refresh_job:
+            try:
+                self.after_cancel(self.admin_refresh_job)
+            except Exception:
+                pass
+            self.admin_refresh_job = None
+
+        # 화면이 바뀌어도 실제 PC 종료 타이머는 유지합니다.
+        # 카운트다운 UI 갱신 예약만 제거합니다.
+        if self.shutdown_countdown_job:
+            try:
+                self.after_cancel(self.shutdown_countdown_job)
+            except Exception:
+                pass
+            self.shutdown_countdown_job = None
+
+        self.admin_refresh_inflight = False
+        self.admin_refresh_pending = False
+
+    def toggle_topmost(self):
+        SFX.play("on" if self.topmost_var.get() else "off")
+        self.attributes("-topmost", self.topmost_var.get())
+
+    def run_async(self, work, on_done=None, on_error=None):
+        """Supabase/네트워크 작업을 GUI 스레드 밖에서 실행."""
+        def runner():
+            try:
+                result = work()
+                if on_done is not None:
+                    self.after(0, lambda r=result: on_done(r))
+            except Exception as e:
+                if on_error is not None:
+                    self.after(0, lambda err=e: on_error(err))
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _widget_exists(self, widget):
+        try:
+            return bool(widget.winfo_exists())
+        except Exception:
+            return False
+
+    def format_shutdown_countdown(self, seconds):
+        seconds = max(0, int(seconds))
+        hours = seconds // 3600
+        minutes = (seconds % 3600) // 60
+        secs = seconds % 60
+        if hours > 0:
+            clock = f"{hours:02d}:{minutes:02d}:{secs:02d}"
+        else:
+            clock = f"{minutes:02d}:{secs:02d}"
+        return f"🖥️ PC 자동 종료까지 {clock}  ·  {seconds:,}초 남음"
+
+    def update_shutdown_countdown(self):
+        self.shutdown_countdown_job = None
+
+        if not hasattr(self, "lbl_shutdown_countdown"):
+            return
+
+        if self.shutdown_deadline <= 0:
+            self._cfg("lbl_shutdown_countdown", text="🖥️ 자동 종료: 사용 안 함",
+                      text_color=PAL["muted"])
+            return
+
+        remaining = max(0, int(self.shutdown_deadline - time.time() + 0.999))
+
+        if remaining <= 0:
+            self._cfg("lbl_shutdown_countdown", text="🖥️ 자동 종료 시간이 되었습니다.",
+                      text_color=COL_ERR)
+            return
+
+        self._cfg("lbl_shutdown_countdown", text=self.format_shutdown_countdown(remaining),
+                  text_color=COL_INFO)
+        self.shutdown_countdown_job = self.after(1000, self.update_shutdown_countdown)
+
+    def update_license_timer_value(self, remaining_seconds):
+        try:
+            remaining_seconds = int(remaining_seconds)
+        except (TypeError, ValueError):
+            remaining_seconds = 0
+
+        self.cached_remaining_seconds = remaining_seconds
+        if remaining_seconds == -1:
+            color = COL_OK
+        elif remaining_seconds <= 0:
+            color = COL_ERR
+        elif remaining_seconds < 3600:
+            color = COL_WARN
+        else:
+            color = PAL["text"]
+        self._cfg("lbl_timer", text=format_time_str(remaining_seconds), text_color=color)
+
+    def refresh_license_async(self):
+        if not self.username:
+            return
+
+        username = self.username
+
+        def work():
+            return self.db_mgr.get_user(username)
+
+        def done(user_data):
+            if self.username != username:
+                return
+            rem = user_data.get("remaining_seconds", 0) if isinstance(user_data, dict) else 0
+            self.update_license_timer_value(rem)
+
+        self.run_async(work, done)
+
+    # ==========================================
+    # 화면 전환 / 페이드 / 비주얼 헬퍼
+    # ==========================================
+    def _fade(self, to, dur=0.2, on_done=None):
+        """창 투명도를 부드럽게 변경 (새 페이드가 시작되면 이전 것은 취소)."""
+        self._fade_gen += 1
+        gen = self._fade_gen
+        try:
+            start = float(self.attributes("-alpha"))
+        except Exception:
+            start = 1.0
+        t0 = time.perf_counter()
+
+        def step():
+            if gen != self._fade_gen:
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+                p = 1.0 if dur <= 0 else min(1.0, (time.perf_counter() - t0) / dur)
+                self.attributes("-alpha", max(0.0, min(1.0, start + (to - start) * ease_in_out(p))))
+            except Exception:
+                return
+            if p < 1.0:
+                self.after(8, step)
+            elif on_done:
+                try:
+                    on_done()
+                except Exception:
+                    pass
+        step()
+
+    def _switch_screen(self, builder):
+        """현재 화면을 페이드 아웃 → 새 화면을 안 보이는 상태로 완성 → 페이드 인.
+        위젯이 하나씩 그려지는 모습이 안 보여서 훨씬 부드럽다."""
+        self._screen_gen += 1
+        gen = self._screen_gen
+
+        def build():
+            if gen != self._screen_gen:
+                return
+            try:
+                builder()
+                self.update_idletasks()
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            finally:
+                self.after(30, lambda: self._fade(1.0, 0.26) if gen == self._screen_gen else None)
+
+        try:
+            visible = float(self.attributes("-alpha")) > 0.5 and bool(self.winfo_viewable())
+        except Exception:
+            visible = False
+        if visible:
+            self._fade(0.0, 0.10, on_done=build)
+        else:
+            try:
+                self.attributes("-alpha", 0.0)
+            except Exception:
+                pass
+            build()
+
+    def show_login_frame(self):
+        self._switch_screen(self._build_login_frame)
+
+    def show_main_frame(self):
+        self._switch_screen(self._build_main_frame)
+
+    def _grad_bar(self, parent, height=3, **pack):
+        h = max(2, int(height * self._get_scale()))
+        bar = GradientBar(parent, height=h, active_fn=lambda: not self.running)
+        pack.setdefault("fill", "x")
+        pack.setdefault("padx", 30)
+        bar.pack(**pack)
+        return bar
+
+    def _badge_image(self, size=64, key=None):
+        k = ("badge", size, key)
+        img = self._img_cache.get(k)
+        if img is None:
+            pil, total = make_badge_pil(size, radius=int(size * 0.32), glow=int(size * 0.34))
+            img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(total, total))
+            self._img_cache[k] = img
+        return img
+
+    def _ring_image(self, value, size=78):
+        return ctk.CTkImage(light_image=make_ring_pil(size, value, False),
+                            dark_image=make_ring_pil(size, value, True), size=(size, size))
+
+    def _ring_to(self, value):
+        """링 프로그레스를 현재 값에서 목표 값까지 부드럽게 채움."""
+        if not hasattr(self, "ring_label") or not self._widget_exists(self.ring_label):
+            return
+        self._ring_gen += 1
+        gen = self._ring_gen
+        start, t0 = self._ring_value, time.perf_counter()
+
+        def step():
+            if gen != self._ring_gen or not self._widget_exists(self.ring_label):
+                return
+            p = min(1.0, (time.perf_counter() - t0) / 0.55)
+            v = start + (value - start) * ease_out_cubic(p)
+            self._ring_value = v
+            try:
+                self.ring_label.configure(image=self._ring_image(v), text=f"{int(round(v * 100))}%")
+            except Exception:
+                return
+            if p < 1.0:
+                self.after(30, step)
+        step()
+
+    def _start_pulse(self):
+        self._pulse_gen += 1
+        self._pulse_step(self._pulse_gen)
+
+    def _pulse_step(self, gen):
+        """실행 중에는 상태 점이 숨 쉬듯 깜빡임."""
+        if gen != self._pulse_gen or not self.running:
+            return
+        if not self.paused:
+            k = (math.sin(time.perf_counter() * 3.6) + 1) / 2
+            ok = resolve_color(COL_OK)
+            try:
+                self._cfg("lbl_status", text_color=mix_hex(ok, resolve_color(PILL["run"][1]), 0.6 * (1 - k)))
+                self._cfg("compact_live", text_color=mix_hex(ok, resolve_color(PAL["surface"]), 0.6 * (1 - k)))
+            except Exception:
+                pass
+        try:
+            self.after(70, lambda g=gen: self._pulse_step(g))
+        except Exception:
+            pass
+
+    # ==========================================
+    # 1. 로그인
+    # ==========================================
+    def _build_login_frame(self):
+        self.clear_window()
+        self.compact_mode = False
+        self.paused = False
+        max_w, max_h = self._screen_limits()
+        w, h = 560, min(820, max_h)
+        self.attributes("-topmost", False)
+        self.minsize(w, h)
+        self.resizable(False, False)
+        self._center_window(w, h)
+
+        shell = ctk.CTkFrame(self, fg_color="transparent")
+        shell.pack(fill="both", expand=True, padx=20, pady=20)
+        card = self._card(shell, radius=32)
+        card.pack(fill="both", expand=True)
+
+        self._grad_bar(card, pady=(16, 0))
+
+        header = ctk.CTkFrame(card, fg_color="transparent")
+        header.pack(fill="x", padx=28, pady=(14, 0))
+        self._lbl(header, "FC ONLINE  ·  MACRO PRO", 10, "bold", "muted").pack(side="left")
+        self.btn_theme_login = self._btn(
+            header, self._theme_btn_text(), self.toggle_theme, "ghost",
+            width=96, height=36, corner_radius=18, border_width=1, border_color=PAL["border"])
+        self.btn_theme_login.pack(side="right")
+        self.btn_sound_login = self._btn(
+            header, self._sound_btn_text(), self.toggle_sound, "ghost",
+            width=44, height=36, corner_radius=18, border_width=1, border_color=PAL["border"])
+        self.btn_sound_login.pack(side="right", padx=(0, 8))
+
+        hero = ctk.CTkFrame(card, fg_color="transparent")
+        hero.pack(fill="x", padx=34, pady=(6, 10))
+        ctk.CTkLabel(hero, text="FC", image=self._badge_image(68), compound="center",
+                     font=self.F(24, "bold"), text_color="#FFFFFF",
+                     fg_color="transparent").pack()
+        title = ctk.CTkFrame(hero, fg_color="transparent")
+        title.pack(pady=(0, 4))
+        self._lbl(title, "FC ONLINE", 26, "bold", "text").pack(side="left")
+        self._lbl(title, "  MACRO PRO", 26, "bold", "primary").pack(side="left")
+        self._lbl(hero, "로그인하고 나만의 매크로 대시보드를 시작하세요.", 12, "normal", "muted").pack()
+
+        chips = ctk.CTkFrame(hero, fg_color="transparent")
+        chips.pack(pady=(12, 0))
+        for text in ("⚡ 자동 감지", "⌨ 단축키", "⏱ 자동 종료"):
+            ctk.CTkLabel(chips, text=f"   {text}   ", height=28, corner_radius=14, font=self.F(10, "bold"),
+                         fg_color=PAL["raised"], text_color=PAL["muted"]).pack(side="left", padx=4)
+
+        auth = ctk.CTkFrame(card, fg_color=PAL["raised"], corner_radius=24,
+                            border_width=1, border_color=PAL["border"])
+        auth.pack(fill="x", padx=28, pady=(6, 8))
+
+        self.tabview = SegTabs(auth, font=self.F(12, "bold"))
+        self.tabview.pack(fill="x", padx=14, pady=14)
+        tab_log = self.tabview.add("로그인")
+        tab_reg = self.tabview.add("회원가입")
+
+        def field(parent, caption, placeholder, show=None):
+            self._lbl(parent, caption, 10, "bold", "muted").pack(anchor="w", padx=6, pady=(8, 4))
+            e = self._entry(parent, placeholder, show=show or "", height=48, corner_radius=16)
+            e.pack(fill="x", padx=4)
+            return e
+
+        cb_kw = dict(font=self.F(11), text_color=PAL["muted"], fg_color=PAL["primary"],
+                     hover_color=PAL["primary_hover"], border_color=PAL["track"],
+                     checkmark_color="#FFFFFF", checkbox_width=20, checkbox_height=20,
+                     corner_radius=6, border_width=2)
+
+        self.ent_log_id = field(tab_log, "아이디", "아이디를 입력하세요")
+        self.ent_log_pw = field(tab_log, "비밀번호", "비밀번호를 입력하세요", "*")
+
+        opt = ctk.CTkFrame(tab_log, fg_color="transparent")
+        opt.pack(fill="x", padx=6, pady=(12, 0))
+        self.var_remember = ctk.BooleanVar(value=bool(self.settings.get("remember_id", True)))
+        ctk.CTkCheckBox(opt, text="아이디 저장", variable=self.var_remember,
+                        command=lambda: SFX.play("on" if self.var_remember.get() else "off"),
+                        **cb_kw).pack(side="left")
+        self.var_showpw = ctk.BooleanVar(value=False)
+
+        def toggle_pw():
+            SFX.play("on" if self.var_showpw.get() else "off")
+            self.ent_log_pw.configure(show="" if self.var_showpw.get() else "*")
+
+        ctk.CTkCheckBox(opt, text="비밀번호 표시", variable=self.var_showpw,
+                        command=toggle_pw, **cb_kw).pack(side="right")
+
+        self.btn_login = self._btn(tab_log, "로그인 계속하기   →", self.action_login, "primary",
+                                   height=52, corner_radius=26, font=self.F(14, "bold"))
+        self.btn_login.pack(fill="x", padx=4, pady=(16, 6))
+
+        self.ent_reg_id = field(tab_reg, "새 아이디", "사용할 아이디")
+        self.ent_reg_pw = field(tab_reg, "새 비밀번호", "사용할 비밀번호", "*")
+        self.btn_register = self._btn(tab_reg, "계정 만들기   →", self.action_register, "primary",
+                                      height=52, corner_radius=26, font=self.F(14, "bold"))
+        self.btn_register.pack(fill="x", padx=4, pady=(28, 6))
+
+        # Enter 키로 제출
+        self.ent_log_id.bind("<Return>", lambda e: self.action_login())
+        self.ent_log_pw.bind("<Return>", lambda e: self.action_login())
+        self.ent_reg_id.bind("<Return>", lambda e: self.action_register())
+        self.ent_reg_pw.bind("<Return>", lambda e: self.action_register())
+
+        self.lbl_msg = self._lbl(card, "", 11, "normal", COL_ERR, wraplength=440)
+        self.lbl_msg.pack(padx=20, pady=(8, 4))
+
+        footer = ctk.CTkFrame(card, fg_color="transparent")
+        footer.pack(fill="x", padx=30, pady=(4, 18))
+        self._lbl(footer, "●  SECURE CONNECTION", 9, "bold", "muted").pack(side="left")
+        self._lbl(footer, f"v{APP_VERSION}", 9, "normal", "muted").pack(side="right")
+
+        saved_id = str(self.settings.get("last_id", "") or "")
+        if saved_id and self.var_remember.get():
+            self.ent_log_id.insert(0, saved_id)
+
+        def focus_first():
+            try:
+                (self.ent_log_pw if saved_id and self.var_remember.get() else self.ent_log_id).focus_set()
+            except Exception:
+                pass
+        self.after(350, focus_first)
+
+        if self.db_mgr.config_error:
+            self.lbl_msg.configure(text="중앙 DB 설정을 확인해 주세요.")
+        self.apply_theme()
+
+    def action_login(self):
+        uid = self.ent_log_id.get().strip()
+        upw = self.ent_log_pw.get().strip()
+
+        if not uid or not upw:
+            SFX.play("deny")
+            self.lbl_msg.configure(
+                text="아이디와 비밀번호를 입력하세요.",
+                text_color=COL_ERR
+            )
+            return
+
+        if hasattr(self, "btn_login"):
+            self.btn_login.configure(state="disabled", text="로그인 중...")
+        self.lbl_msg.configure(text="Supabase에 연결 중...", text_color=COL_WARN)
+
+        def work():
+            return self.db_mgr.login_user(uid, upw, self.user_ip)
+
+        def done(result):
+            success, msg = result
+            if hasattr(self, "btn_login") and self._widget_exists(self.btn_login):
+                self.btn_login.configure(state="normal", text="로그인 계속하기   →")
+
+            SFX.play("success" if success else "error")
+            if success:
+                self._remember_login_id(uid)
+                self.username = uid
+                self.cached_remaining_seconds = None
+                self.show_main_frame()
+            elif hasattr(self, "lbl_msg") and self._widget_exists(self.lbl_msg):
+                self.lbl_msg.configure(text=msg, text_color=COL_ERR)
+
+        def failed(err):
+            if hasattr(self, "btn_login") and self._widget_exists(self.btn_login):
+                self.btn_login.configure(state="normal", text="로그인 계속하기   →")
+            if hasattr(self, "lbl_msg") and self._widget_exists(self.lbl_msg):
+                self.lbl_msg.configure(
+                    text=f"연결 오류: {err}",
+                    text_color=COL_ERR
+                )
+
+        self.run_async(work, done, failed)
+
+    def action_register(self):
+        uid = self.ent_reg_id.get().strip()
+        upw = self.ent_reg_pw.get().strip()
+
+        if not uid or not upw:
+            SFX.play("deny")
+            self.lbl_msg.configure(
+                text="새 아이디와 비밀번호를 입력하세요.",
+                text_color=COL_ERR
+            )
+            return
+
+        if hasattr(self, "btn_register"):
+            self.btn_register.configure(state="disabled", text="처리 중...")
+        self.lbl_msg.configure(text="Supabase에 연결 중...", text_color=COL_WARN)
+
+        def work():
+            return self.db_mgr.register_user(uid, upw, self.user_ip)
+
+        def done(result):
+            success, msg = result
+            SFX.play("success" if success else "error")
+            if hasattr(self, "btn_register") and self._widget_exists(self.btn_register):
+                self.btn_register.configure(state="normal", text="계정 만들기   →")
+            if hasattr(self, "lbl_msg") and self._widget_exists(self.lbl_msg):
+                self.lbl_msg.configure(
+                    text=msg,
+                    text_color=COL_OK if success else COL_ERR
+                )
+
+        def failed(err):
+            if hasattr(self, "btn_register") and self._widget_exists(self.btn_register):
+                self.btn_register.configure(state="normal", text="계정 만들기   →")
+            if hasattr(self, "lbl_msg") and self._widget_exists(self.lbl_msg):
+                self.lbl_msg.configure(
+                    text=f"연결 오류: {err}",
+                    text_color=COL_ERR
+                )
+
+        self.run_async(work, done, failed)
+
+    def is_admin(self):
+        return bool(self.db_mgr.admin_session)
+
+    def _remember_login_id(self, uid):
+        try:
+            remember = bool(self.var_remember.get())
+        except Exception:
+            remember = True
+        self.settings["remember_id"] = remember
+        self.settings["last_id"] = uid if remember else ""
+        self._save_settings()
+
+    # ==========================================
+    # 2. 메인 화면
+    # ==========================================
+    def _build_main_frame(self):
+        self.clear_window()
+        self.compact_mode = False
+        self.paused = False
+        admin = self.is_admin()
+        self.attributes("-topmost", bool(self.settings.get("topmost", True)))
+
+        max_w, max_h = self._screen_limits()
+        self._main_min = (min(1320 if admin else 920, max_w), min(800, max_h))
+        self.resizable(True, True)
+        self.minsize(*self._main_min)
+        mw, mh = self._main_size()
+        self._center_window(mw, mh)
+
+        self.main_container = ctk.CTkFrame(self, fg_color="transparent")
+        self.main_container.pack(fill="both", expand=True, padx=20, pady=20)
+        self.main_container.grid_columnconfigure(0, weight=1)
+        if admin:
+            self.main_container.grid_columnconfigure(1, weight=1)
+        self.main_container.grid_rowconfigure(1, weight=1)
+
+        # ---------- 헤더 ----------
+        header = self._card(self.main_container, radius=26)
+        header.grid(row=0, column=0, columnspan=2 if admin else 1, sticky="ew", pady=(0, 14))
+        ctk.CTkLabel(header, text="FC", image=self._badge_image(46, key="hdr"), compound="center",
+                     font=self.F(16, "bold"), text_color="#FFFFFF",
+                     fg_color="transparent").pack(side="left", padx=(12, 6), pady=4)
+
+        heading = ctk.CTkFrame(header, fg_color="transparent")
+        heading.pack(side="left", pady=12)
+        self._lbl(heading, "CONTROL CENTER", 9, "bold", "muted").pack(anchor="w")
+        self._lbl(heading, f"반가워요, {self.username}", 22, "bold", "text").pack(anchor="w", pady=(2, 0))
+
+        actions = ctk.CTkFrame(header, fg_color="transparent")
+        actions.pack(side="right", padx=16, pady=14)
+        self.btn_theme_main = self._btn(
+            actions, self._theme_btn_text(), self.toggle_theme, "ghost",
+            width=96, height=40, corner_radius=20, border_width=1, border_color=PAL["border"])
+        self.btn_theme_main.pack(side="right", padx=(8, 0))
+        self.btn_sound_main = self._btn(
+            actions, self._sound_btn_text(), self.toggle_sound, "ghost",
+            width=44, height=40, corner_radius=20, border_width=1, border_color=PAL["border"])
+        self.btn_sound_main.pack(side="right", padx=(8, 0))
+        self._btn(actions, "로그아웃", self.action_logout, "ghost",
+                  width=88, height=40, corner_radius=20).pack(side="right")
+        if admin:
+            ctk.CTkLabel(actions, text="ADMIN", width=64, height=26, corner_radius=13,
+                         font=self.F(10, "bold"), fg_color=PILL["pause"][1],
+                         text_color=COL_WARN).pack(side="right", padx=(0, 10))
+
+        # ---------- 관리자 패널 ----------
+        if admin:
+            admin_frame = self._card(self.main_container, radius=26)
+            admin_frame.grid(row=1, column=0, padx=(0, 8), sticky="nsew")
+            self._lbl(admin_frame, "ADMIN CONSOLE", 15, "bold", "text").pack(anchor="w", padx=20, pady=(20, 2))
+            self._lbl(admin_frame, "계정과 라이선스를 관리합니다.", 10, "normal", "muted").pack(
+                anchor="w", padx=20, pady=(0, 12))
+
+            self.admin_tabs = SegTabs(admin_frame, font=self.F(12, "bold"))
+            self.admin_tabs.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+            tab_user = self.admin_tabs.add("유저 관리")
+            tab_license = self.admin_tabs.add("라이선스 관리")
+
+            self.user_list_box = ctk.CTkScrollableFrame(tab_user, fg_color="transparent")
+            self.user_list_box.pack(fill="both", expand=True, pady=5)
+            ctrl = ctk.CTkFrame(tab_user, fg_color="transparent")
+            ctrl.pack(fill="x", pady=6)
+            self.ent_add_time = self._entry(ctrl, "시간(분)", width=90, height=38)
+            self.ent_add_time.pack(side="left", padx=3)
+            for label, width, kind, cmd in [
+                ("시간 충전", 88, "primary", self.admin_add_time),
+                ("KICK", 66, "danger", self.admin_kick_user),
+                ("계정 삭제", 88, "ghost", self.admin_delete_user),
+                ("새로고침", 88, "ghost", self.manual_admin_refresh),
+            ]:
+                self._btn(ctrl, label, cmd, kind, width=width).pack(side="left", padx=3)
+
+            self.license_list_box = ctk.CTkScrollableFrame(tab_license, fg_color="transparent")
+            self.license_list_box.pack(fill="both", expand=True, pady=5)
+            lic_ctrl = ctk.CTkFrame(tab_license, fg_color="transparent")
+            lic_ctrl.pack(fill="x", pady=6)
+            self.lic_duration = self._menu(lic_ctrl, ["1시간", "1일", "7일", "30일", "무제한"], width=115)
+            self.lic_duration.pack(side="left", padx=3)
+            self._btn(lic_ctrl, "코드 생성", self.admin_generate_license, "primary", width=100).pack(side="left", padx=3)
+            self._btn(lic_ctrl, "선택 삭제", self.admin_delete_license, "ghost", width=100).pack(side="left", padx=3)
+
+            self.selected_user = None
+            self.selected_license = None
+            self.user_buttons = {}
+            self.license_buttons = {}
+            self.refresh_admin_panel()
+
+        # ---------- 매크로 패널 ----------
+        macro_frame = self._card(self.main_container, radius=26)
+        macro_frame.grid(row=1, column=1 if admin else 0, padx=(8, 0) if admin else 0, sticky="nsew")
+        self.macro_panel = macro_frame
+
+        self._grad_bar(macro_frame, pady=(16, 0))
+
+        bar = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        bar.pack(fill="x", padx=22, pady=(14, 6))
+        self._lbl(bar, "MACRO SESSION", 10, "bold", "muted").pack(side="left")
+        self.lbl_status = ctk.CTkLabel(bar, text="", width=104, height=26, corner_radius=13,
+                                       font=self.F(10, "bold"))
+        self.lbl_status.pack(side="left", padx=10)
+        self.lbl_app_version = self._lbl(bar, f"v{APP_VERSION}", 10, "normal", "muted")
+        self.lbl_app_version.pack(side="right")
+
+        tools = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        tools.pack(fill="x", padx=20, pady=(0, 10))
+        self.btn_update = self._btn(tools, "업데이트 확인", self.on_update_button, "ghost",
+                                    width=112, height=34, corner_radius=17)
+        self.btn_update.pack(side="left", padx=(0, 6))
+        self.btn_hotkey = self._btn(tools, "단축키 설정", self.open_hotkey_settings, "ghost",
+                                    width=100, height=34, corner_radius=17)
+        self.btn_hotkey.pack(side="left", padx=6)
+        self.topmost_var = ctk.BooleanVar(value=bool(self.settings.get("topmost", True)))
+        self.chk_topmost = ctk.CTkSwitch(
+            tools, text="항상 위", variable=self.topmost_var, command=self.toggle_topmost,
+            font=self.F(11), text_color=PAL["text"], progress_color=PAL["primary"],
+            fg_color=PAL["track"], button_color="#FFFFFF", button_hover_color="#F0F0F0")
+        self.chk_topmost.pack(side="right")
+        self.start_hotkey_listener()
+
+        # 통계 카드 3개 + 진행률 링
+        stats = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        stats.pack(fill="x", padx=20, pady=(4, 6))
+        for i in range(4):
+            stats.grid_columnconfigure(i, weight=1, uniform="stat")
+
+        def stat_card(col, caption, value, accent):
+            cell = self._card(stats, raised=True, radius=20)
+            cell.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 5, 5))
+            inner = ctk.CTkFrame(cell, fg_color="transparent")
+            inner.pack(fill="both", expand=True)
+            ctk.CTkFrame(inner, width=4, corner_radius=2, fg_color=accent).pack(
+                side="left", fill="y", padx=(12, 0), pady=14)
+            body = ctk.CTkFrame(inner, fg_color="transparent")
+            body.pack(side="left", fill="both", expand=True)
+            self._lbl(body, caption, 10, "bold", "muted").pack(anchor="w", padx=12, pady=(12, 0))
+            val = self._lbl(body, value, 17, "bold", "text")
+            val.pack(anchor="w", padx=12, pady=(3, 12))
+            return val
+
+        self.lbl_timer = stat_card(0, "라이선스 남은 시간", "동기화 중...", PAL["primary"])
+        self.lbl_elapsed = stat_card(1, "경과 시간", "00:00", PAL["accent2"])
+        self.lbl_eta = stat_card(2, "예상 남은 시간", "—", PAL["accent3"])
+
+        ring_cell = self._card(stats, raised=True, radius=20)
+        ring_cell.grid(row=0, column=3, sticky="nsew", padx=(5, 0))
+        self._ring_value = 0.0
+        self.ring_label = ctk.CTkLabel(
+            ring_cell, text="0%", image=self._ring_image(0.0), compound="center",
+            font=self.F(14, "bold"), text_color=PAL["text"], fg_color="transparent")
+        self.ring_label.pack(expand=True, pady=8)
+
+        # 라이선스 코드
+        key_row = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        key_row.pack(fill="x", padx=20, pady=(8, 2))
+        self.ent_key = self._entry(key_row, "라이선스 코드 입력", height=48, corner_radius=16, font=self.F(12))
+        self.ent_key.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.ent_key.bind("<Return>", lambda e: self.action_redeem())
+        self.btn_redeem = self._btn(key_row, "충전", self.action_redeem, "primary",
+                                    width=84, height=48, corner_radius=24)
+        self.btn_redeem.pack(side="right")
+        self.lbl_key_msg = self._lbl(macro_frame, "", 10, "normal", "muted")
+        self.lbl_key_msg.pack(pady=(2, 2))
+
+        # 실행 설정
+        config = self._card(macro_frame, raised=True, radius=22)
+        config.pack(fill="x", padx=20, pady=6)
+        self._lbl(config, "실행 설정", 14, "bold", "text").pack(anchor="w", padx=17, pady=(14, 6))
+
+        def chip(parent, text, command):
+            return self._btn(parent, text, command, "ghost", width=54, height=28,
+                             corner_radius=14, font=self.F(10, "bold"),
+                             border_width=1, border_color=PAL["border"], sfx="tab")
+
+        row1 = ctk.CTkFrame(config, fg_color="transparent")
+        row1.pack(fill="x", padx=14, pady=(0, 8))
+        self._lbl(row1, "목표 판수", 11, "normal", "muted").pack(side="left")
+        self.ent_match = self._entry(row1, "", width=72, height=38, justify="center")
+        self.ent_match.insert(0, str(self.settings.get("target", "10")))
+        self.ent_match.pack(side="left", padx=(8, 14))
+        for n in (5, 10, 20, 50):
+            chip(row1, f"{n}판", lambda v=n: self._set_entry(self.ent_match, v)).pack(side="left", padx=3)
+
+        row2 = ctk.CTkFrame(config, fg_color="transparent")
+        row2.pack(fill="x", padx=14, pady=(0, 14))
+        self._lbl(row2, "자동 종료", 11, "normal", "muted").pack(side="left")
+        self.ent_shutdown_hour = self._entry(row2, "", width=48, height=38, justify="center")
+        self.ent_shutdown_hour.insert(0, str(self.settings.get("shutdown_hour", "0")))
+        self.ent_shutdown_hour.pack(side="left", padx=(8, 4))
+        self._lbl(row2, "시간", 10, "normal", "muted").pack(side="left")
+        self.ent_shutdown_minute = self._entry(row2, "", width=48, height=38, justify="center")
+        self.ent_shutdown_minute.insert(0, str(self.settings.get("shutdown_minute", "0")))
+        self.ent_shutdown_minute.pack(side="left", padx=(6, 4))
+        self._lbl(row2, "분", 10, "normal", "muted").pack(side="left", padx=(0, 10))
+
+        def set_shutdown(h, m):
+            self._set_entry(self.ent_shutdown_hour, h)
+            self._set_entry(self.ent_shutdown_minute, m)
+
+        for text, h, m in (("끄기", 0, 0), ("30분", 0, 30), ("1시간", 1, 0), ("2시간", 2, 0)):
+            chip(row2, text, lambda a=h, b=m: set_shutdown(a, b)).pack(side="left", padx=3)
+
+        sd_row = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        sd_row.pack(fill="x", padx=22, pady=(4, 0))
+        self.lbl_shutdown_countdown = self._lbl(sd_row, "자동 종료: 사용 안 함", 10, "normal", "muted")
+        self.lbl_shutdown_countdown.pack(side="left")
+        self.btn_cancel_shutdown = self._btn(
+            sd_row, "예약 취소", self.cancel_shutdown, "ghost", width=74, height=24,
+            corner_radius=12, font=self.F(10, "bold"))
+        self.btn_cancel_shutdown.pack(side="right")
+
+        # 진행률
+        prog_row = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        prog_row.pack(fill="x", padx=22, pady=(12, 6))
+        self.lbl_progress = self._lbl(prog_row, "진행률  0 / 0 판", 14, "bold", "text")
+        self.lbl_progress.pack(side="left")
+        self.progress_bar = SmoothProgress(macro_frame, height=12, corner_radius=8,
+                                           progress_color=PAL["primary"], fg_color=PAL["track"])
+        self.progress_bar.set(0, instant=True)
+        self.progress_bar.pack(fill="x", padx=22, pady=(0, 10))
+
+        # 시작 / 일시정지 / 정지
+        buttons = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        buttons.pack(fill="x", padx=20, pady=(4, 8))
+        self.btn_start = self._btn(buttons, "시작하기  →", self.start_macro, "primary",
+                                   height=56, corner_radius=28, font=self.F(15, "bold"))
+        self.btn_start.pack(side="left", fill="x", expand=True, padx=(0, 5))
+        self.btn_pause = self._btn(buttons, "⏸  일시정지", self.toggle_pause, "ghost",
+                                   width=136, height=56, corner_radius=28, font=self.F(13, "bold"),
+                                   border_width=1, border_color=PAL["border"])
+        self.btn_pause.pack(side="left", padx=5)
+        self.btn_stop = self._btn(buttons, "■  정지", self.stop_macro, "danger",
+                                  width=116, height=56, corner_radius=28, font=self.F(14, "bold"))
+        self.btn_stop.pack(side="right", padx=(5, 0))
+        self._set_enabled(self.btn_pause, False, "ghost")
+        self._set_enabled(self.btn_stop, False, "danger")
+
+        # 로그
+        loghead = ctk.CTkFrame(macro_frame, fg_color="transparent")
+        loghead.pack(fill="x", padx=22, pady=(6, 4))
+        self._lbl(loghead, "ACTIVITY LOG", 10, "bold", "muted").pack(side="left")
+        self._btn(loghead, "복사", self._copy_log, "ghost", width=52, height=26, corner_radius=13,
+                  font=self.F(10, "bold")).pack(side="right")
+        self._btn(loghead, "지우기", self._clear_log, "ghost", width=60, height=26, corner_radius=13,
+                  font=self.F(10, "bold")).pack(side="right", padx=6)
+        self.log_box = ctk.CTkTextbox(macro_frame, height=120, corner_radius=18,
+                                      fg_color=PAL["field"], text_color=PAL["text"],
+                                      border_width=1, border_color=PAL["border"],
+                                      font=ctk.CTkFont(family=self.mono_font, size=11))
+        self.log_box.pack(fill="both", expand=True, padx=20, pady=(0, 18))
+        for tag, color in LOG_COLORS.items():
+            try:
+                self.log_box.tag_config(tag, foreground=color)
+            except Exception:
+                pass
+
+        self._set_status("idle")
+        self.apply_theme()
+        self.update_ui_timer()
+        self.refresh_license_async()
+        self.update_shutdown_countdown()
+        self.log_msg("✅ 준비 완료 — 목표 판수를 확인하고 시작하기를 눌러 주세요.")
+        self.after(1200, self.check_for_updates_async)
+        if not self.timer_thread_running:
+            self.timer_thread_running = True
+            threading.Thread(target=self.timer_loop, daemon=True).start()
+
+    def _clear_log(self):
+        try:
+            self.log_box.delete("1.0", "end")
+        except Exception:
+            pass
+
+    def _copy_log(self):
+        try:
+            text = self.log_box.get("1.0", "end").strip()
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.log_msg("📋 로그를 클립보드에 복사했습니다.")
+        except Exception:
+            pass
+
+    def cancel_shutdown(self):
+        if self.shutdown_timer is None and self.shutdown_deadline <= 0:
+            self.log_msg("ℹ 예약된 자동 종료가 없습니다.")
+            return
+        if self.shutdown_timer is not None:
+            try:
+                self.shutdown_timer.cancel()
+            except Exception:
+                pass
+            self.shutdown_timer = None
+        if self.shutdown_countdown_job is not None:
+            try:
+                self.after_cancel(self.shutdown_countdown_job)
+            except Exception:
+                pass
+            self.shutdown_countdown_job = None
+        self.shutdown_deadline = 0.0
+        self.update_shutdown_countdown()
+        self.log_msg("🛑 PC 자동 종료 예약을 취소했습니다.")
+
+    # ==========================================
+    # 창 애니메이션 (minsize / DPI 문제 해결)
+    # ==========================================
+    def _animate_geometry(self, tw, th, tx=None, ty=None, steps=None, delay=None,
+                          on_done=None, on_mid=None):
+        """창 크기/위치 전환. 위젯 트리를 매 프레임 다시 배치하면 뚝뚝 끊기므로
+        '살짝 페이드 아웃 → 한 번에 크기 변경 → 페이드 인' 방식으로 부드럽게 보이게 한다."""
+        self._anim_gen += 1
+        gen = self._anim_gen
+        try:
+            self.update_idletasks()
+            s = self._get_scale()
+            sw = max(1, self.winfo_width() / s)
+            sh = max(1, self.winfo_height() / s)
+            sx, sy = self.winfo_x(), self.winfo_y()
+            if tx is None:
+                tx = int(sx + (sw - tw) * s / 2)
+            if ty is None:
+                ty = int(sy + (sh - th) * s / 2)
+            scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+            tx = int(max(0, min(tx, scr_w - tw * s)))
+            ty = int(max(0, min(ty, scr_h - th * s - 40)))
+        except Exception:
+            tx = ty = None
+
+        def mid():
+            try:
+                if gen != self._anim_gen:
+                    return
+                if on_mid:
+                    try:
+                        on_mid()
+                    except Exception:
+                        pass
+                try:
+                    if tx is None:
+                        self.geometry(f"{int(tw)}x{int(th)}")
+                    else:
+                        self.geometry(f"{int(tw)}x{int(th)}+{tx}+{ty}")
+                    self.update_idletasks()
+                except Exception:
+                    pass
+            finally:
+                self._fade(1.0, 0.20, on_done=on_done if gen == self._anim_gen else None)
+
+        self._fade(0.0, 0.09, on_done=mid)
+
+    def _make_draggable(self, widget):
+        def start(e):
+            self._drag_off = (e.x_root - self.winfo_x(), e.y_root - self.winfo_y())
+
+        def move(e):
+            off = getattr(self, "_drag_off", None)
+            if not off or not self.compact_mode:
+                return
+            self.wm_geometry(f"+{max(0, e.x_root - off[0])}+{max(0, e.y_root - off[1])}")
+
+        try:
+            widget.bind("<ButtonPress-1>", start, add="+")
+            widget.bind("<B1-Motion>", move, add="+")
+        except Exception:
+            pass
+        for child in widget.winfo_children():
+            if isinstance(child, (ctk.CTkFrame, ctk.CTkLabel)):
+                self._make_draggable(child)
+
+    def _main_size(self):
+        admin = self.is_admin()
+        max_w, max_h = self._screen_limits()
+        return min(1480 if admin else 1060, max_w), min(920 if admin else 900, max_h)
+
+    def show_compact_running_view(self):
+        if getattr(self, "compact_mode", False):
+            return
+        self.compact_mode = True
+        try:
+            if self.state() == "zoomed":
+                self.state("normal")
+            self.update_idletasks()
+            self._saved_rect = (self.winfo_x(), self.winfo_y())
+        except Exception:
+            self._saved_rect = None
+
+        W, H = 380, 350
+
+        def build_compact():
+            try:
+                self.main_container.pack_forget()
+            except Exception:
+                pass
+            # 큰 minsize가 남아 있으면 창이 작아지지 못함 → 먼저 낮춘다.
+            self.minsize(280, 220)
+            self.resizable(False, False)
+            self.attributes("-topmost", True)
+
+            self.compact_container = self._card(self, radius=26)
+            self.compact_container.pack(fill="both", expand=True, padx=10, pady=10)
+            box = self.compact_container
+            self._grad_bar(box, pady=(14, 0), padx=22)
+
+            top = ctk.CTkFrame(box, fg_color="transparent")
+            top.pack(fill="x", padx=18, pady=(10, 0))
+            self.compact_live = self._lbl(top, "● LIVE SESSION", 10, "bold", COL_OK)
+            self.compact_live.pack(side="left")
+            self._lbl(top, "FC ONLINE", 10, "bold", "muted").pack(side="right")
+
+            self._lbl(box, "남은 판수", 11, "bold", "muted").pack(pady=(10, 0))
+            self.compact_remaining = self._lbl(box, "0", 46, "bold", "text")
+            self.compact_remaining.pack(pady=(0, 0))
+            self.compact_sub = self._lbl(box, "0 / 0 판 완료", 11, "normal", "muted")
+            self.compact_sub.pack(pady=(0, 8))
+
+            self.compact_progress = SmoothProgress(box, height=10, corner_radius=8,
+                                                   progress_color=PAL["primary"], fg_color=PAL["track"])
+            self.compact_progress.set(0, instant=True)
+            self.compact_progress.pack(fill="x", padx=24, pady=(0, 10))
+
+            info = ctk.CTkFrame(box, fg_color="transparent")
+            info.pack(fill="x", padx=24)
+            self.compact_elapsed = self._lbl(info, "경과  00:00", 11, "bold", "text")
+            self.compact_elapsed.pack(side="left")
+            self.compact_eta = self._lbl(info, "예상  —", 11, "bold", "text")
+            self.compact_eta.pack(side="right")
+            self.compact_shutdown = self._lbl(box, "🖥 자동 종료 꺼짐", 10, "normal", "muted")
+            self.compact_shutdown.pack(pady=(6, 8))
+
+            row = ctk.CTkFrame(box, fg_color="transparent")
+            row.pack(fill="x", padx=18, pady=(0, 16))
+            self.compact_pause = self._btn(row, "⏸  일시정지" if not self.paused else "▶  재개",
+                                           self.toggle_pause, "ghost", height=46, corner_radius=23,
+                                           font=self.F(12, "bold"), border_width=1, border_color=PAL["border"])
+            self.compact_pause.pack(side="left", fill="x", expand=True, padx=(0, 5))
+            self.compact_stop = self._btn(row, "■  정지", self.stop_macro, "danger", height=46,
+                                          corner_radius=23, font=self.F(12, "bold"))
+            self.compact_stop.pack(side="right", fill="x", expand=True, padx=(5, 0))
+
+            self._make_draggable(box)
+            self._sync_pause_ui()
+            self.update_progress_ui()
+            try:
+                target = max(0, self.target_match)
+                self.compact_progress.set(min(1.0, self.current_match / target) if target else 0.0,
+                                          instant=True)
+            except Exception:
+                pass
+
+        # 화면 오른쪽 위로 이동하며 축소 (게임 화면을 덜 가림)
+        s = self._get_scale()
+        tx = int(self.winfo_screenwidth() - W * s - 24 * s)
+        self._animate_geometry(W, H, tx, int(24 * s), on_mid=build_compact)
+
+    def update_compact_elapsed(self):
+        """(호환용) 통계 갱신은 _tick_run_stats가 담당."""
+        self._update_run_labels()
+
+    def restore_main_view(self):
+        if not getattr(self, "compact_mode", False):
+            return
+        self.compact_mode = False
+        w, h = self._main_size()
+        tx = ty = None
+        if self._saved_rect:
+            tx, ty = self._saved_rect
+
+        def mid():
+            try:
+                if hasattr(self, "compact_container") and self.compact_container.winfo_exists():
+                    self.compact_container.destroy()
+            except Exception:
+                pass
+            try:
+                self.main_container.pack(fill="both", expand=True, padx=20, pady=20)
+            except Exception:
+                pass
+            try:
+                self.attributes("-topmost", bool(self.topmost_var.get()))
+            except Exception:
+                pass
+
+        def done():
+            try:
+                self.minsize(*self._main_min)
+                self.resizable(True, True)
+            except Exception:
+                pass
+
+        self._animate_geometry(w, h, tx, ty, on_mid=mid, on_done=done)
+
+    # ==========================================
+    # 경과 시간 / ETA / 일시정지
+    # ==========================================
+    def _fmt_clock(self, seconds):
+        seconds = max(0, int(seconds))
+        h, rem = divmod(seconds, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+    def _active_elapsed(self):
+        if not self.macro_started_at:
+            return 0
+        now = time.time()
+        paused = self.paused_total + ((now - self.pause_started) if self.paused else 0)
+        return max(0, now - self.macro_started_at - paused)
+
+    def _update_run_labels(self):
+        elapsed = self._active_elapsed() if self.running else self.last_elapsed
+        clock = self._fmt_clock(elapsed)
+        cur, target = self.current_match, self.target_match
+        if self.running and cur > 0 and target > cur:
+            eta = self._fmt_clock(elapsed / cur * (target - cur))
+        elif target > 0 and cur >= target:
+            eta = "완료"
+        elif self.running:
+            eta = "계산 중..."
+        else:
+            eta = "—"
+        self._cfg("lbl_elapsed", text=clock)
+        self._cfg("lbl_eta", text=eta)
+        if self.compact_mode:
+            self._cfg("compact_elapsed", text=f"경과  {clock}")
+            self._cfg("compact_eta", text=f"예상  {eta}")
+            if self.shutdown_deadline > 0:
+                rem = max(0, int(self.shutdown_deadline - time.time() + 0.999))
+                self._cfg("compact_shutdown", text=f"🖥 PC 종료까지 {self._fmt_clock(rem)}",
+                          text_color=COL_INFO)
+            else:
+                self._cfg("compact_shutdown", text="🖥 자동 종료 꺼짐", text_color=PAL["muted"])
+
+    def _start_run_ticker(self):
+        self.run_stats_gen += 1
+        self._tick_run_stats(self.run_stats_gen)
+
+    def _tick_run_stats(self, gen):
+        if gen != self.run_stats_gen or not self.running:
+            return
+        self._update_run_labels()
+        try:
+            self.after(1000, lambda g=gen: self._tick_run_stats(g))
+        except Exception:
+            pass
+
+    def toggle_pause(self):
+        if not self.running:
+            return
+        now = time.time()
+        if not self.paused:
+            self.paused = True
+            self.pause_started = now
+            self.log_msg("⏸ 매크로를 일시정지했습니다.")
+        else:
+            self.paused_total += now - self.pause_started
+            self.paused = False
+            self.log_msg("▶ 매크로를 재개합니다.")
+            self.focus_game_window()
+        self._sync_pause_ui()
+        self._update_run_labels()
+
+    def _sync_pause_ui(self):
+        txt = "▶  재개" if self.paused else "⏸  일시정지"
+        self._cfg("btn_pause", text=txt)
+        self._cfg("compact_pause", text=txt)
+        self._cfg("compact_live",
+                  text="● PAUSED" if self.paused else "● LIVE SESSION",
+                  text_color=COL_WARN if self.paused else COL_OK)
+        self._set_status("pause" if self.paused else "run")
+
+    def action_redeem(self):
+        key = self.ent_key.get().strip()
+        if not key:
+            SFX.play("deny")
+            self.lbl_key_msg.configure(
+                text="라이선스 코드를 입력하세요.",
+                text_color=COL_ERR
+            )
+            return
+
+        if hasattr(self, "btn_redeem"):
+            self.btn_redeem.configure(state="disabled", text="확인 중...")
+        self.lbl_key_msg.configure(
+            text="Supabase에서 확인 중...",
+            text_color=COL_WARN
+        )
+
+        username = self.username
+
+        def work():
+            return self.db_mgr.redeem_license(
+                username,
+                key,
+                self.user_ip
+            )
+
+        def done(result):
+            if self.username != username:
+                return
+
+            success, msg = result
+            SFX.play("success" if success else "error")
+            if hasattr(self, "btn_redeem") and self._widget_exists(self.btn_redeem):
+                self.btn_redeem.configure(state="normal", text="충전")
+
+            if hasattr(self, "lbl_key_msg") and self._widget_exists(self.lbl_key_msg):
+                self.lbl_key_msg.configure(
+                    text=msg,
+                    text_color=COL_OK if success else COL_ERR
+                )
+
+            if success and key == MASTER_KEY:
+                self.show_main_frame()
+            elif success:
+                self.cached_remaining_seconds = None
+                self.refresh_license_async()
+
+        def failed(err):
+            if hasattr(self, "btn_redeem") and self._widget_exists(self.btn_redeem):
+                self.btn_redeem.configure(state="normal", text="충전")
+            if hasattr(self, "lbl_key_msg") and self._widget_exists(self.lbl_key_msg):
+                self.lbl_key_msg.configure(
+                    text=f"연결 오류: {err}",
+                    text_color=COL_ERR
+                )
+
+        self.run_async(work, done, failed)
+
+    def action_logout(self):
+        username = self.username
+
+        # 실행 중인 옛 매크로 스레드를 확실히 무효화.
+        self.running = False
+        self.macro_run_id += 1
+        self.admin_refresh_pending = False
+        self.admin_action_inflight = False
+
+        # UI/session state는 즉시 지워 버튼이 멈춰 보이지 않게 함.
+        self.username = None
+        self.cached_remaining_seconds = None
+        self.db_mgr.current_username = None
+        self.db_mgr.admin_session = False
+        self.show_login_frame()
+
+        if username:
+            def work():
+                return self.db_mgr._rpc(
+                    "logout_user",
+                    {"p_username": username},
+                    timeout=3
+                )
+            self.run_async(work)
+
+    def refresh_admin_panel(self):
+        if (
+            not self.is_admin()
+            or not hasattr(self, "user_list_box")
+            or not hasattr(self, "license_list_box")
+        ):
+            return
+
+        if self.admin_refresh_inflight:
+            self.admin_refresh_pending = True
+            return
+
+        self.admin_refresh_inflight = True
+        self.admin_refresh_request_id += 1
+        request_id = self.admin_refresh_request_id
+        generation = self.ui_generation
+
+        def work():
+            return self.db_mgr.load_db()
+
+        def callback_is_current():
+            return (
+                generation == self.ui_generation
+                and request_id == self.admin_refresh_request_id
+                and self.is_admin()
+            )
+
+        def done(db):
+            # 로그아웃/화면 전환 뒤 늦게 도착한 예전 응답은 무시.
+            if not callback_is_current():
+                return
+
+            self.admin_refresh_inflight = False
+
+            # 삭제/생성 직후 새 요청이 들어왔으면 오래된 결과를
+            # 그리지 않고 곧바로 최신 데이터를 다시 요청.
+            if self.admin_refresh_pending:
+                self.admin_refresh_pending = False
+                self.after(0, self.refresh_admin_panel)
+                return
+
+            if db is None:
+                if hasattr(self, "log_box"):
+                    self.log_msg(
+                        f"⚠ 관리자 목록 갱신 실패: "
+                        f"{self.db_mgr.last_error or 'Supabase 응답 오류'}"
+                    )
+            else:
+                self._render_admin_panel(db)
+
+            if self.is_admin():
+                self.admin_refresh_job = self.after(
+                    4000,
+                    self.refresh_admin_panel
+                )
+
+        def failed(err):
+            if not callback_is_current():
+                return
+
+            self.admin_refresh_inflight = False
+            if hasattr(self, "log_box"):
+                self.log_msg(f"⚠ 관리자 목록 갱신 오류: {err}")
+
+            if self.admin_refresh_pending:
+                self.admin_refresh_pending = False
+                self.after(0, self.refresh_admin_panel)
+            elif self.is_admin():
+                self.admin_refresh_job = self.after(
+                    4000,
+                    self.refresh_admin_panel
+                )
+
+        self.run_async(work, done, failed)
+
+    def _style_list_btn(self, btn, selected, color, accent="primary"):
+        try:
+            if selected:
+                fg = PAL[accent]
+                hv = PAL["primary_hover"] if accent == "primary" else PAL["danger_hover"]
+                btn.configure(fg_color=fg, hover_color=hv, text_color="#FFFFFF")
+            else:
+                btn.configure(fg_color=PAL["raised"], hover_color=PAL["track"], text_color=color)
+        except Exception:
+            pass
+
+    def _render_admin_panel(self, db):
+        if (
+            not self.is_admin()
+            or not hasattr(self, "user_list_box")
+            or not hasattr(self, "license_list_box")
+            or not self._widget_exists(self.user_list_box)
+            or not self._widget_exists(self.license_list_box)
+        ):
+            return
+
+        now = time.time()
+
+        current_users = set(db.get("users", {}).keys())
+
+        for uid in list(self.user_buttons.keys()):
+            if uid not in current_users:
+                try:
+                    self.user_buttons[uid].destroy()
+                except Exception:
+                    pass
+                self.user_buttons.pop(uid, None)
+                self.user_button_status_colors.pop(uid, None)
+
+        for uid, info in db.get("users", {}).items():
+            last_heartbeat = info.get("last_heartbeat") or 0
+            try:
+                last_heartbeat = float(last_heartbeat)
+            except (TypeError, ValueError):
+                last_heartbeat = 0
+
+            is_on = (
+                bool(info.get("is_online", False))
+                and (now - last_heartbeat < 15)
+            )
+            is_macro = info.get("is_macro_running", False) and is_on
+
+            if is_macro:
+                status, color = "⚡ 구동중", COL_WARN
+            elif is_on:
+                status, color = "🟢 접속중", COL_OK
+            else:
+                status, color = "🔴 오프라인", PAL["muted"]
+
+            self.user_button_status_colors[uid] = color
+            rem = format_time_str(info.get("remaining_seconds") or 0)
+            text_value = (
+                f"[{status}] ID: {uid} | IP: {info.get('last_ip', '')}\n"
+                f"남은시간: {rem}"
+            )
+
+            selected = self.selected_user == uid
+            if uid not in self.user_buttons:
+                btn = FancyButton(
+                    self.user_list_box, sfx="tick", text=text_value, anchor="w", height=54,
+                    corner_radius=14, font=self.F(12, "bold"),
+                    fg_color=PAL["raised"], hover_color=PAL["track"], text_color=color,
+                    command=lambda u=uid: self.select_user(u)
+                )
+                btn.pack(fill="x", pady=3)
+                self.user_buttons[uid] = btn
+            else:
+                self.user_buttons[uid].configure(text=text_value)
+            self._style_list_btn(self.user_buttons[uid], selected, color, "primary")
+
+        current_licenses = set(db.get("licenses", {}).keys())
+
+        for lic_code in list(self.license_buttons.keys()):
+            if lic_code not in current_licenses:
+                try:
+                    self.license_buttons[lic_code].destroy()
+                except Exception:
+                    pass
+                self.license_buttons.pop(lic_code, None)
+                self.license_button_status_colors.pop(lic_code, None)
+
+        for lic_code, l_info in db.get("licenses", {}).items():
+            used_by = l_info.get("used_by")
+            is_used = bool(l_info.get("is_used", False) or used_by)
+            if is_used:
+                status_str = (
+                    f"사용완료: {used_by}"
+                    if used_by
+                    else "사용완료: 삭제된 계정"
+                )
+                color = PAL["muted"]
+            else:
+                status_str = "사용가능"
+                color = COL_OK
+            self.license_button_status_colors[lic_code] = color
+
+            text_value = (
+                f"[{l_info.get('type', '알 수 없음')}] {lic_code}\n"
+                f"{status_str}"
+            )
+
+            selected = self.selected_license == lic_code
+            if lic_code not in self.license_buttons:
+                btn = FancyButton(
+                    self.license_list_box, sfx="tick", text=text_value, anchor="w", height=54,
+                    corner_radius=14, font=self.F(12, "bold"),
+                    fg_color=PAL["raised"], hover_color=PAL["track"], text_color=color,
+                    command=lambda c=lic_code: self.select_license(c)
+                )
+                btn.pack(fill="x", pady=3)
+                self.license_buttons[lic_code] = btn
+            else:
+                self.license_buttons[lic_code].configure(text=text_value)
+            self._style_list_btn(self.license_buttons[lic_code], selected, color, "danger")
+
+    def manual_admin_refresh(self):
+        """관리자 패널을 즉시 백그라운드 새로고침."""
+        if self.admin_refresh_job is not None:
+            try:
+                self.after_cancel(self.admin_refresh_job)
+            except Exception:
+                pass
+            self.admin_refresh_job = None
+
+        if self.admin_refresh_inflight:
+            self.admin_refresh_pending = True
+        else:
+            self.refresh_admin_panel()
+
+        if hasattr(self, "log_box"):
+            self.log_msg("🔄 관리자 목록 새로고침을 요청했습니다.")
+
+    def select_user(self, uid):
+        previous = self.selected_user
+        self.selected_user = uid
+        if previous in self.user_buttons:
+            self._style_list_btn(self.user_buttons[previous], False,
+                                 self.user_button_status_colors.get(previous, PAL["muted"]), "primary")
+        if uid in self.user_buttons:
+            self._style_list_btn(self.user_buttons[uid], True, "#FFFFFF", "primary")
+
+    def select_license(self, code):
+        previous = self.selected_license
+        self.selected_license = code
+        if previous in self.license_buttons:
+            self._style_list_btn(self.license_buttons[previous], False,
+                                 self.license_button_status_colors.get(previous, PAL["muted"]), "danger")
+        if code in self.license_buttons:
+            self._style_list_btn(self.license_buttons[code], True, "#FFFFFF", "danger")
+
+    def admin_add_time(self):
+        if not self.selected_user:
+            self.log_msg("❌ 먼저 유저를 선택하세요.")
+            return
+        if self.admin_action_inflight:
+            self.log_msg("⏳ 다른 관리자 작업이 처리 중입니다.")
+            return
+
+        try:
+            mins = int(self.ent_add_time.get().strip())
+        except ValueError:
+            self.log_msg("❌ 충전할 시간을 숫자로 입력하세요.")
+            return
+
+        if mins <= 0:
+            self.log_msg("❌ 1분 이상의 시간을 입력하세요.")
+            return
+
+        target = self.selected_user
+        self.admin_action_inflight = True
+        self.log_msg(f"⏳ {target} 계정에 {mins}분 충전 중...")
+
+        def work():
+            return self.db_mgr.admin_add_time(target, mins)
+
+        def done(result):
+            self.admin_action_inflight = False
+            ok, msg = result
+            self.log_msg(f"{'✅' if ok else '❌'} {msg}")
+            self.manual_admin_refresh()
+
+        def failed(err):
+            self.admin_action_inflight = False
+            self.log_msg(f"❌ 시간 충전 오류: {err}")
+            self.manual_admin_refresh()
+
+        self.run_async(work, done, failed)
+
+    def admin_kick_user(self):
+        if not self.selected_user:
+            self.log_msg("❌ 먼저 유저를 선택하세요.")
+            return
+        if self.admin_action_inflight:
+            self.log_msg("⏳ 다른 관리자 작업이 처리 중입니다.")
+            return
+
+        target = self.selected_user
+        self.admin_action_inflight = True
+        self.log_msg(f"⏳ {target} KICK 처리 중...")
+
+        def work():
+            return self.db_mgr.admin_kick_user(target)
+
+        def done(result):
+            self.admin_action_inflight = False
+            ok, msg = result
+            if ok and self.selected_user == target:
+                self.selected_user = None
+            self.log_msg(f"{'✅' if ok else '❌'} {msg}")
+            self.manual_admin_refresh()
+
+        def failed(err):
+            self.admin_action_inflight = False
+            self.log_msg(f"❌ KICK 오류: {err}")
+            self.manual_admin_refresh()
+
+        self.run_async(work, done, failed)
+
+    def admin_delete_user(self):
+        if not self.selected_user:
+            self.log_msg("❌ 삭제할 계정을 먼저 선택하세요.")
+            return
+        if self.selected_user == self.username:
+            self.log_msg("❌ 현재 로그인한 관리자 계정은 삭제할 수 없습니다.")
+            return
+        if self.admin_action_inflight:
+            self.log_msg("⏳ 다른 관리자 작업이 처리 중입니다.")
+            return
+
+        target = self.selected_user
+        self.admin_action_inflight = True
+        self.log_msg(f"⏳ {target} 계정 삭제 중...")
+
+        def work():
+            return self.db_mgr.admin_delete_user(target)
+
+        def done(result):
+            self.admin_action_inflight = False
+            ok, msg = result
+            if ok and self.selected_user == target:
+                self.selected_user = None
+            self.log_msg(f"{'🗑️' if ok else '❌'} {msg}")
+            self.manual_admin_refresh()
+
+        def failed(err):
+            self.admin_action_inflight = False
+            self.log_msg(f"❌ 계정 삭제 오류: {err}")
+            self.manual_admin_refresh()
+
+        self.run_async(work, done, failed)
+
+    def admin_generate_license(self):
+        if self.admin_action_inflight:
+            self.log_msg("⏳ 다른 관리자 작업이 처리 중입니다.")
+            return
+
+        duration = self.lic_duration.get()
+        self.admin_action_inflight = True
+        self.log_msg(f"⏳ {duration} 라이선스 생성 중...")
+
+        def work():
+            return self.db_mgr.generate_license(duration)
+
+        def done(new_code):
+            self.admin_action_inflight = False
+            if new_code:
+                self.log_msg(f"✅ 신규 코드 생성: {new_code} ({duration})")
+            else:
+                self.log_msg("❌ 라이선스 생성에 실패했습니다.")
+            self.manual_admin_refresh()
+
+        def failed(err):
+            self.admin_action_inflight = False
+            self.log_msg(f"❌ 라이선스 생성 오류: {err}")
+            self.manual_admin_refresh()
+
+        self.run_async(work, done, failed)
+
+    def admin_delete_license(self):
+        if not self.selected_license:
+            self.log_msg("❌ 삭제할 라이선스를 먼저 선택하세요.")
+            return
+        if self.admin_action_inflight:
+            self.log_msg("⏳ 다른 관리자 작업이 처리 중입니다.")
+            return
+
+        target = self.selected_license
+        self.admin_action_inflight = True
+        self.log_msg(f"⏳ {target} 라이선스 삭제 중...")
+
+        def work():
+            return self.db_mgr.admin_delete_license(target)
+
+        def done(result):
+            self.admin_action_inflight = False
+            ok, msg = result
+            if ok and self.selected_license == target:
+                self.selected_license = None
+            self.log_msg(f"{'🗑️' if ok else '❌'} {msg}")
+            self.manual_admin_refresh()
+
+        def failed(err):
+            self.admin_action_inflight = False
+            self.log_msg(f"❌ 라이선스 삭제 오류: {err}")
+            self.manual_admin_refresh()
+
+        self.run_async(work, done, failed)
+
+    # ==========================================
+    # 타이머
+    # ==========================================
+    def update_ui_timer(self):
+        if not hasattr(self, "lbl_timer") or not self.username:
+            return 0
+
+        if self.cached_remaining_seconds is None:
+            self._cfg("lbl_timer", text="동기화 중...", text_color=PAL["muted"])
+            return 0
+
+        rem = self.cached_remaining_seconds
+        self.update_license_timer_value(rem)
+        return rem
+
+    def timer_loop(self):
+        while True:
+            if not self.username:
+                time.sleep(0.25)
+                continue
+
+            username = self.username
+
+            try:
+                # 이 함수는 백그라운드 스레드에서 실행되므로
+                # Supabase 응답을 기다려도 GUI가 멈추지 않습니다.
+                data = self.db_mgr.heartbeat(username, self.running)
+
+                if data is not None and self.username == username:
+                    if data.get("deleted") or data.get("force_logout"):
+                        self.running = False
+                        self.db_mgr.current_username = None
+                        self.db_mgr.admin_session = False
+                        self.username = None
+                        self.after(0, self.show_login_frame)
+                    else:
+                        rem = data.get("remaining_seconds", 0)
+                        self.cached_remaining_seconds = rem
+                        self.after(
+                            0,
+                            lambda value=rem: self.update_license_timer_value(value)
+                        )
+
+                        if rem <= 0 and self.running and rem != -1:
+                            self.after(0, self.stop_macro)
+            except Exception:
+                pass
+
+            time.sleep(1)
+
+    def open_hotkey_settings(self):
+        old = getattr(self, "_hotkey_win", None)
+        try:
+            if old is not None and old.winfo_exists():
+                old.lift()
+                old.focus_force()
+                return
+        except Exception:
+            pass
+
+        win = ctk.CTkToplevel(self)
+        self._hotkey_win = win
+        win.title("창 숨기기 단축키 설정")
+        win.geometry("380x300")
+        win.resizable(False, False)
+        win.transient(self)
+        win.attributes("-topmost", True)
+        win.configure(fg_color=PAL["window"])
+
+        card = self._card(win, radius=22)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        self._lbl(card, "⌨  창 숨기기 / 보이기", 17, "bold", "text").pack(pady=(22, 4))
+        self._lbl(card, "매크로는 계속 실행되고 창만 화면에서 숨겨집니다.", 11, "normal", "muted").pack(pady=(0, 14))
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(pady=4)
+        mod_menu = self._menu(row, ["Ctrl + Alt", "Ctrl + Shift", "Alt + Shift"], width=130)
+        mod_menu.set(self.hotkey_mod_name)
+        mod_menu.pack(side="left", padx=5)
+
+        key_menu = self._menu(row, list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + [str(i) for i in range(10)], width=80)
+        key_menu.set(self.hotkey_key_name)
+        key_menu.pack(side="left", padx=5)
+
+        status = self._lbl(card, f"현재: {self.hotkey_mod_name} + {self.hotkey_key_name}", 12, "bold", COL_INFO)
+        status.pack(pady=12)
+
+        def save_hotkey():
+            self.hotkey_mod_name = mod_menu.get()
+            self.hotkey_key_name = key_menu.get()
+            status.configure(text=f"저장됨: {self.hotkey_mod_name} + {self.hotkey_key_name}")
+            self.restart_hotkey_listener()
+            self._save_run_settings()
+            self.log_msg(f"⌨ 창 숨기기 단축키: {self.hotkey_mod_name} + {self.hotkey_key_name}")
+            self.after(450, win.destroy)
+
+        self._btn(card, "저장", save_hotkey, "primary", height=40, corner_radius=14).pack(
+            fill="x", padx=60, pady=(2, 18))
+
+    def _hotkey_mod_value(self):
+        return {
+            "Ctrl + Alt": 0x0002 | 0x0001,
+            "Ctrl + Shift": 0x0002 | 0x0004,
+            "Alt + Shift": 0x0001 | 0x0004,
+        }.get(self.hotkey_mod_name, 0x0002 | 0x0001)
+
+    def start_hotkey_listener(self):
+        if os.name != "nt" or self.hotkey_thread_running:
+            return
+        self.hotkey_thread_running = True
+        self.hotkey_thread = threading.Thread(
+            target=self._hotkey_loop, daemon=True
+        )
+        self.hotkey_thread.start()
+
+    def restart_hotkey_listener(self):
+        self.hotkey_registered = False
+
+    def _hotkey_loop(self):
+        if os.name != "nt":
+            return
+
+        user32 = ctypes.windll.user32
+        HOTKEY_ID = 0xB001
+        last_signature = None
+        registered = False
+        msg = wintypes.MSG()
+
+        while self.hotkey_thread_running:
+            signature = (self.hotkey_mod_name, self.hotkey_key_name)
+
+            if signature != last_signature or not self.hotkey_registered:
+                if registered:
+                    try:
+                        user32.UnregisterHotKey(None, HOTKEY_ID)
+                    except Exception:
+                        pass
+
+                vk = ord(self.hotkey_key_name.upper())
+                registered = bool(
+                    user32.RegisterHotKey(
+                        None, HOTKEY_ID,
+                        self._hotkey_mod_value() | 0x4000, vk
+                    )
+                )
+                self.hotkey_registered = registered
+                last_signature = signature
+
+            if registered and user32.PeekMessageW(
+                ctypes.byref(msg), None, 0, 0, 1
+            ):
+                if msg.message == 0x0312 and msg.wParam == HOTKEY_ID:
+                    try:
+                        self.after(0, self.toggle_window_visibility)
+                    except Exception:
+                        pass
+
+            time.sleep(0.03)
+
+        if registered:
+            try:
+                user32.UnregisterHotKey(None, HOTKEY_ID)
+            except Exception:
+                pass
+
+    def toggle_window_visibility(self):
+        try:
+            if self.state() == "withdrawn":
+                self.deiconify()
+                self.lift()
+                if hasattr(self, "topmost_var") and self.topmost_var.get():
+                    self.attributes("-topmost", True)
+                self.focus_force()
+            else:
+                self.withdraw()
+        except Exception:
+            pass
+
+    # ==========================================
+    # 자동 업데이트
+    # ==========================================
+    def _version_tuple(self, version):
+        try:
+            parts = str(version).strip().lstrip("vV").split(".")
+            nums = []
+            for part in parts[:4]:
+                match = re.match(r"(\d+)", part)
+                nums.append(int(match.group(1)) if match else 0)
+            while len(nums) < 4:
+                nums.append(0)
+            return tuple(nums)
+        except Exception:
+            return (0, 0, 0, 0)
+
+    def _is_newer_version(self, latest, current=APP_VERSION):
+        return self._version_tuple(latest) > self._version_tuple(current)
+
+    def check_for_updates_async(self, manual=False):
+        if self.update_check_inflight:
+            return
+
+        self.update_check_inflight = True
+
+        if manual and hasattr(self, "btn_update"):
+            self.btn_update.configure(
+                state="disabled",
+                text="확인 중..."
+            )
+
+        def work():
+            return self.db_mgr.get_latest_update(UPDATE_CHANNEL)
+
+        def done(info):
+            self.update_check_inflight = False
+
+            if hasattr(self, "btn_update"):
+                self.btn_update.configure(state="normal")
+
+            if not info:
+                if hasattr(self, "btn_update"):
+                    self.btn_update.configure(
+                        text="업데이트 확인",
+                        fg_color=PAL["raised"], hover_color=PAL["track"], text_color=PAL["text"]
+                    )
+                if manual and hasattr(self, "log_box"):
+                    self.log_msg(
+                        "⚠ 업데이트 정보를 불러오지 못했습니다."
+                    )
+                return
+
+            latest = str(info.get("version", "")).strip()
+
+            if not latest:
+                if manual and hasattr(self, "log_box"):
+                    self.log_msg(
+                        "⚠ Supabase의 최신 버전 값이 비어 있습니다."
+                    )
+                return
+
+            if self._is_newer_version(latest):
+                self.update_info = info
+
+                if hasattr(self, "btn_update"):
+                    self.btn_update.configure(
+                        text=f"업데이트 v{latest}",
+                        fg_color=PAL["ok_btn"], hover_color=PAL["ok_btn_hover"], text_color="#FFFFFF"
+                    )
+
+                notes = str(info.get("notes") or "").strip()
+                self.log_msg(
+                    f"🆕 새 버전 v{latest} 사용 가능"
+                    + (f" · {notes}" if notes else "")
+                )
+
+                if bool(info.get("force_update", False)):
+                    self.log_msg(
+                        "⚠ 필수 업데이트입니다. 업데이트 후 매크로를 사용할 수 있습니다."
+                    )
+                    if hasattr(self, "btn_start") and not self.running:
+                        self._set_enabled(self.btn_start, False, "primary")
+            else:
+                self.update_info = None
+
+                if hasattr(self, "btn_update"):
+                    self.btn_update.configure(
+                        text="최신 버전",
+                        fg_color=PAL["raised"], hover_color=PAL["track"], text_color=PAL["text"]
+                    )
+
+                if manual and hasattr(self, "log_box"):
+                    self.log_msg(
+                        f"✅ 현재 v{APP_VERSION}이 최신 버전입니다."
+                    )
+
+        def failed(err):
+            self.update_check_inflight = False
+            if hasattr(self, "btn_update"):
+                self.btn_update.configure(
+                    state="normal",
+                    text="업데이트 확인"
+                )
+            if manual and hasattr(self, "log_box"):
+                self.log_msg(
+                    f"⚠ 업데이트 확인 오류: {err}"
+                )
+
+        self.run_async(work, done, failed)
+
+    def on_update_button(self):
+        if self.update_download_inflight:
+            return
+
+        if not self.update_info:
+            self.check_for_updates_async(manual=True)
+            return
+
+        self.download_and_install_update()
+
+    def _sha256_file(self, path):
+        hasher = hashlib.sha256()
+
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+
+        return hasher.hexdigest().lower()
+
+    def download_and_install_update(self):
+        if self.update_download_inflight:
+            return
+
+        info = self.update_info or {}
+        latest = str(info.get("version", "")).strip()
+        download_url = str(
+            info.get("download_url", "")
+        ).strip()
+        expected_sha256 = str(
+            info.get("sha256", "")
+        ).strip().lower()
+
+        # GitHub UI에서 복사한 값이 "sha256:..." 형태여도 자동 처리
+        if expected_sha256.startswith("sha256:"):
+            expected_sha256 = expected_sha256.split(":", 1)[1].strip()
+
+        # 복사 과정에서 들어간 공백/개행 제거
+        expected_sha256 = "".join(expected_sha256.split())
+
+        if not getattr(sys, "frozen", False):
+            self.log_msg(
+                "⚠ 자동 설치는 EXE에서만 동작합니다. "
+                "Python 실행 상태에서는 업데이트 확인만 가능합니다."
+            )
+            return
+
+        if not download_url:
+            self.log_msg(
+                "❌ Supabase 업데이트 정보에 download_url이 없습니다."
+            )
+            return
+
+        if len(expected_sha256) != 64:
+            self.log_msg(
+                "❌ SHA-256 값이 올바르지 않아 업데이트를 중단했습니다."
+            )
+            return
+
+        self.update_download_inflight = True
+
+        if hasattr(self, "btn_update"):
+            self.btn_update.configure(
+                state="disabled",
+                text="다운로드 0%"
+            )
+
+        current_exe = os.path.abspath(sys.executable)
+        new_exe = os.path.join(
+            tempfile.gettempdir(),
+            f"FC_ONLINE_MACRO_PRO_{latest}.new.exe"
+        )
+
+        def work():
+            with requests.get(
+                download_url,
+                stream=True,
+                timeout=(8, 90)
+            ) as response:
+                response.raise_for_status()
+
+                total = int(
+                    response.headers.get(
+                        "Content-Length",
+                        "0"
+                    ) or 0
+                )
+                received = 0
+
+                with open(new_exe, "wb") as f:
+                    for chunk in response.iter_content(
+                        chunk_size=1024 * 512
+                    ):
+                        if not chunk:
+                            continue
+
+                        f.write(chunk)
+                        received += len(chunk)
+
+                        if total > 0:
+                            percent = max(
+                                0,
+                                min(
+                                    100,
+                                    int(received * 100 / total)
+                                )
+                            )
+
+                            self.after(
+                                0,
+                                lambda p=percent: (
+                                    self.btn_update.configure(
+                                        text=f"다운로드 {p}%"
+                                    )
+                                    if hasattr(self, "btn_update")
+                                    else None
+                                )
+                            )
+
+            actual_sha256 = self._sha256_file(
+                new_exe
+            )
+
+            if actual_sha256 != expected_sha256:
+                try:
+                    os.remove(new_exe)
+                except Exception:
+                    pass
+
+                raise RuntimeError(
+                    "다운로드한 파일의 SHA-256이 "
+                    "서버에 등록된 값과 다릅니다."
+                )
+
+            return new_exe, current_exe
+
+        def done(paths):
+            self.update_download_inflight = False
+            new_path, target_path = paths
+
+            if hasattr(self, "btn_update"):
+                self.btn_update.configure(
+                    state="disabled",
+                    text="설치 중..."
+                )
+
+            try:
+                self._launch_update_replacer(
+                    new_path,
+                    target_path
+                )
+
+                self.log_msg(
+                    f"✅ v{latest} 다운로드 완료. "
+                    "프로그램을 종료한 뒤 새 버전으로 자동 재실행합니다."
+                )
+
+                self.after(
+                    700,
+                    self._exit_for_update
+                )
+
+            except Exception as e:
+                if hasattr(self, "btn_update"):
+                    self.btn_update.configure(
+                        state="normal",
+                        text=f"업데이트 v{latest}"
+                    )
+
+                self.log_msg(
+                    f"❌ 업데이트 설치 준비 실패: {e}"
+                )
+
+        def failed(err):
+            self.update_download_inflight = False
+
+            if hasattr(self, "btn_update"):
+                self.btn_update.configure(
+                    state="normal",
+                    text=f"업데이트 v{latest}"
+                )
+
+            self.log_msg(
+                f"❌ 업데이트 실패: {err}"
+            )
+
+        self.run_async(
+            work,
+            done,
+            failed
+        )
+
+    def _launch_update_replacer(
+        self,
+        new_exe,
+        target_exe
+    ):
+        """
+        실행 중인 EXE는 Windows에서 직접 덮어쓸 수 없어서
+        임시 BAT가 기존 프로세스 종료를 기다린 뒤 교체합니다.
+        """
+        pid = os.getpid()
+
+        bat_path = os.path.join(
+            tempfile.gettempdir(),
+            f"fc_macro_update_{pid}.bat"
+        )
+
+        safe_new = new_exe.replace(
+            "%",
+            "%%"
+        )
+        safe_target = target_exe.replace(
+            "%",
+            "%%"
+        )
+
+        lines = [
+            "@echo off",
+            "setlocal",
+            "set PYINSTALLER_RESET_ENVIRONMENT=1",
+            "set _PYI_ARCHIVE_FILE=",
+            "set _PYI_APPLICATION_HOME_DIR=",
+            "set _PYI_PARENT_PROCESS_LEVEL=",
+            "set _PYI_SPLASH_IPC=",
+            "set tries=0",
+            ":waitcopy",
+            (
+                f'copy /Y "{safe_new}" '
+                f'"{safe_target}" >NUL 2>&1'
+            ),
+            "if not errorlevel 1 goto launch",
+            "set /a tries+=1",
+            "if %tries% GEQ 60 goto failed",
+            "timeout /t 1 /nobreak >NUL",
+            "goto waitcopy",
+            ":launch",
+            "timeout /t 1 /nobreak >NUL",
+            f'start "" "{safe_target}"',
+            f'del /Q "{safe_new}" >NUL 2>&1',
+            'del /Q "%~f0"',
+            "exit /b 0",
+            ":failed",
+            (
+                'echo Update failed: target executable stayed locked '
+                '> "%TEMP%\\fc_macro_update_error.txt"'
+            ),
+            "exit /b 1",
+        ]
+
+        bat_text = (
+            "\r\n".join(lines)
+            + "\r\n"
+        )
+
+        with open(
+            bat_path,
+            "w",
+            encoding="mbcs",
+            errors="replace"
+        ) as f:
+            f.write(bat_text)
+
+        creationflags = 0
+
+        if os.name == "nt":
+            creationflags = getattr(
+                subprocess,
+                "CREATE_NO_WINDOW",
+                0
+            )
+
+        # PyInstaller onefile 런타임 환경을 updater가 물려받지 않도록
+        # 내부 _PYI_* 변수를 명시적으로 제거하고 공식 reset 플래그를 설정.
+        updater_env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("_PYI_")
+        }
+        updater_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+
+        subprocess.Popen(
+            [
+                "cmd.exe",
+                "/c",
+                bat_path
+            ],
+            creationflags=creationflags,
+            close_fds=True,
+            env=updater_env
+        )
+
+    def _exit_for_update(self):
+        self.running = False
+        self.macro_run_id += 1
+        self.hotkey_thread_running = False
+
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    # ==========================================
+    # 매크로 시작 / 정지
+    # ==========================================
+    def start_macro(self):
+        if self.running:
+            self.log_msg("⚠ 이미 매크로가 실행 중입니다.")
+            return
+
+        rem = self.cached_remaining_seconds
+
+        if rem is None:
+            self.log_msg("⏳ 라이선스 정보를 동기화 중입니다. 잠시 후 다시 눌러주세요.")
+            self.refresh_license_async()
+            return
+
+        if rem != -1 and rem <= 0:
+            self.log_msg("❌ 시간이 부족합니다. 라이선스를 충전하세요.")
+            return
+
+        try:
+            self.target_match = int(self.ent_match.get())
+            if self.target_match <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            self.log_msg("❌ 판수를 1 이상의 숫자로 입력하세요.")
+            return
+
+        try:
+            shutdown_hour = int(
+                self.ent_shutdown_hour.get().strip() or "0"
+            )
+            shutdown_minute = int(
+                self.ent_shutdown_minute.get().strip() or "0"
+            )
+            if (
+                shutdown_hour < 0
+                or shutdown_minute < 0
+                or shutdown_minute > 59
+            ):
+                raise ValueError
+
+            self.shutdown_seconds = (
+                shutdown_hour * 3600
+                + shutdown_minute * 60
+            )
+        except (TypeError, ValueError):
+            self.log_msg(
+                "❌ 종료 시간은 0 이상의 숫자로 입력하세요. (분: 0~59)"
+            )
+            return
+
+        # 기존 자동종료 예약은 새 실행 설정으로 교체.
+        if self.shutdown_timer is not None:
+            try:
+                self.shutdown_timer.cancel()
+            except Exception:
+                pass
+            self.shutdown_timer = None
+
+        if self.shutdown_countdown_job is not None:
+            try:
+                self.after_cancel(self.shutdown_countdown_job)
+            except Exception:
+                pass
+            self.shutdown_countdown_job = None
+
+        if self.shutdown_seconds > 0:
+            self.shutdown_deadline = time.time() + self.shutdown_seconds
+            self.shutdown_timer = threading.Timer(
+                self.shutdown_seconds,
+                self.shutdown_computer
+            )
+            self.shutdown_timer.daemon = True
+            self.shutdown_timer.start()
+        else:
+            self.shutdown_deadline = 0.0
+
+        # 이전 실행의 남아 있는 스레드를 무효화.
+        self.macro_run_id += 1
+        run_id = self.macro_run_id
+
+        self.running = True
+        self.paused = False
+        self.paused_total = 0.0
+        self.pause_started = 0.0
+        self.last_elapsed = 0
+        self.macro_started_at = time.time()
+        self.current_match = 0
+        self._save_run_settings()
+
+        self._set_enabled(self.btn_start, False, "primary")
+        self._set_enabled(self.btn_stop, True, "danger")
+        self._set_enabled(self.btn_pause, True, "ghost")
+        self._sync_pause_ui()
+        self.ent_match.configure(state="disabled")
+        self.ent_shutdown_hour.configure(state="disabled")
+        self.ent_shutdown_minute.configure(state="disabled")
+
+        self.lbl_progress.configure(
+            text=f"진행률: 0 / {self.target_match} 판"
+        )
+        self.progress_bar.set(0)
+
+        self.update_progress_ui()
+        self.log_msg("🚀 매크로가 시작되었습니다!")
+
+        if self.shutdown_seconds > 0:
+            h, remain = divmod(self.shutdown_seconds, 3600)
+            m = remain // 60
+            self.log_msg(
+                f"⏱ {h}시간 {m}분 후 컴퓨터가 자동 종료됩니다."
+            )
+        else:
+            self.log_msg("🖥️ PC 자동 종료 기능은 사용하지 않습니다.")
+
+        self.update_shutdown_countdown()
+        self.show_compact_running_view()
+        self._start_run_ticker()
+        self.focus_game_window()
+
+        threading.Thread(
+            target=self.macro_loop,
+            args=(run_id,),
+            daemon=True
+        ).start()
+
+    def shutdown_computer(self):
+        self.shutdown_deadline = 0.0
+        try:
+            self.after(
+                0,
+                lambda: (
+                    self.log_msg("⏱ 설정 시간이 되어 컴퓨터를 종료합니다."),
+                    self.lbl_shutdown_countdown.configure(
+                        text="🖥️ 자동 종료 시간이 되었습니다.",
+                        text_color=COL_ERR
+                    ) if hasattr(self, "lbl_shutdown_countdown") else None
+                )
+            )
+        except:
+            pass
+
+        time.sleep(1)
+        os.system("shutdown /s /t 0")
+
+    def stop_macro(self, run_id=None):
+        if run_id is not None and run_id != self.macro_run_id:
+            return
+
+        if self.running:
+            self.last_elapsed = self._active_elapsed()
+        self.running = False
+        self.paused = False
+        self.macro_run_id += 1
+        self.run_stats_gen += 1
+
+        if hasattr(self, "btn_start"):
+            self._set_enabled(self.btn_start, True, "primary")
+        if hasattr(self, "btn_stop"):
+            self._set_enabled(self.btn_stop, False, "danger")
+        if hasattr(self, "btn_pause"):
+            self._set_enabled(self.btn_pause, False, "ghost")
+            self._cfg("btn_pause", text="⏸  일시정지")
+
+        for name in ("ent_match", "ent_shutdown_hour", "ent_shutdown_minute"):
+            self._cfg(name, state="normal")
+
+        self._cfg("lbl_progress",
+                  text=f"정지됨: {self.current_match} / {self.target_match} 판")
+        self._set_status("stopped")
+
+        if hasattr(self, "log_box"):
+            self.log_msg("⏹ 매크로가 정지되었습니다.")
+        self.restore_main_view()
+        self._update_run_labels()
+
+    def _log_tag(self, msg):
+        s = msg.lstrip()
+        if s.startswith("❌"):
+            return "err"
+        if s.startswith(("⚠", "🛑")):
+            return "warn"
+        if s.startswith(("★", "🎉", "✅", "🚀")):
+            return "ok"
+        if s.startswith(("⚡", "⏱", "🖥", "⌨", "📋", "ℹ", "▶", "⏸", "⏹")):
+            return "info"
+        return None
+
+    def _log_sound(self, msg):
+        s = msg.lstrip()
+        if s.startswith("★"):
+            SFX.play("coin")
+        elif s.startswith("🎉"):
+            SFX.play("fanfare")
+        elif s.startswith("❌"):
+            SFX.play("error")
+        elif s.startswith("⚠"):
+            SFX.play("deny")
+
+    def log_msg(self, msg):
+        # GUI 위젯은 메인 스레드에서 처리
+        if threading.current_thread() is not threading.main_thread():
+            self.after(
+                0,
+                lambda m=msg: self.log_msg(m)
+            )
+            return
+
+        self._log_sound(msg)
+        if not hasattr(self, "log_box"):
+            return
+
+        try:
+            if not self._widget_exists(self.log_box):
+                return
+            self.log_box.insert("end", f"[{time.strftime('%H:%M:%S')}] ", "ts")
+            self.log_box.insert("end", f"{msg}\n", self._log_tag(msg))
+            self.log_box.see("end")
+            if int(self.log_box.index("end-1c").split(".")[0]) > 800:
+                self.log_box.delete("1.0", "200.0")
+        except Exception:
+            pass
+
+    def update_progress_ui(self):
+        if not hasattr(self, "lbl_progress"):
+            return
+
+        cur = self.current_match
+        target = max(0, self.target_match)
+        value = min(1.0, cur / target) if target > 0 else 0.0
+
+        self._cfg("lbl_progress", text=f"진행률: {cur} / {target} 판")
+        try:
+            self.progress_bar.set(value)
+        except Exception:
+            pass
+        self._ring_to(value)
+
+        if getattr(self, "compact_mode", False):
+            self._cfg("compact_remaining", text=str(max(0, target - cur)))
+            self._cfg("compact_sub", text=f"{cur} / {target} 판 완료")
+            try:
+                self.compact_progress.set(value)
+            except Exception:
+                pass
+        self._update_run_labels()
+
+    def focus_game_window(self):
+        """FC ONLINE 창을 맨 앞으로 가져오기"""
+        if not HAS_WIN32:
+            return False
+
+        try:
+            hwnd = win32gui.FindWindow(
+                None,
+                "FC ONLINE"
+            )
+
+            if hwnd:
+                win32gui.ShowWindow(
+                    hwnd,
+                    win32con.SW_RESTORE
+                )
+
+                win32gui.SetForegroundWindow(
+                    hwnd
+                )
+
+                return True
+
+        except:
+            pass
+
+        return False
+
+    def find_image(
+        self,
+        screen_gray,
+        template_name,
+        threshold=0.7
+    ):
+        """캐시된 grayscale 템플릿으로 화면을 빠르게 매칭."""
+        try:
+            template_gray = self.template_cache.get(template_name)
+
+            if template_gray is None:
+                path = resource_path(template_name)
+                template_gray = cv2.imread(
+                    path,
+                    cv2.IMREAD_GRAYSCALE
+                )
+                if template_gray is None:
+                    self.template_cache[template_name] = False
+                    return False
+                self.template_cache[template_name] = template_gray
+            elif template_gray is False:
+                return False
+
+            if len(screen_gray.shape) == 3:
+                screen_gray = cv2.cvtColor(
+                    screen_gray,
+                    cv2.COLOR_BGR2GRAY
+                )
+
+            sh, sw = screen_gray.shape[:2]
+            th, tw = template_gray.shape[:2]
+            if th > sh or tw > sw:
+                return False
+
+            res = cv2.matchTemplate(
+                screen_gray,
+                template_gray,
+                cv2.TM_CCOEFF_NORMED
+            )
+            _, max_val, _, _ = cv2.minMaxLoc(res)
+            return max_val >= threshold
+
+        except Exception:
+            return False
+
+    def press_esc_fixed(self):
+        """예전 코드와 동일한 ESC 2회 입력"""
+        for _ in range(2):
+            pydirectinput.keyDown("esc")
+            time.sleep(0.1)
+            pydirectinput.keyUp("esc")
+            time.sleep(0.1)
+
+    # ==========================================
+    # 핵심 매크로 루프
+    # 예전 정상 작동 코드 기반으로 교체
+    # ==========================================
+    def macro_loop(self, run_id):
+        last_key_time = 0.0
+        last_error_log = 0.0
+        reward_latched = False
+
+        while self.running and run_id == self.macro_run_id:
+            if self.paused:
+                time.sleep(0.15)
+                continue
+            try:
+                # 한 프레임당 grayscale 변환은 한 번만 수행.
+                screen_np = np.array(ImageGrab.grab())
+                screen_gray = cv2.cvtColor(
+                    screen_np,
+                    cv2.COLOR_RGB2GRAY
+                )
+
+                # 1. 하이라이트
+                if self.find_image(
+                    screen_gray,
+                    "img_highlight.png",
+                    threshold=0.7
+                ):
+                    self.log_msg(
+                        "⚡ [감지] 하이라이트 화면 -> ESC 입력"
+                    )
+                    self.press_esc_fixed()
+                    time.sleep(1.0)
+                    continue
+
+                # 2. 경기 보상
+                reward_detected = self.find_image(
+                    screen_gray,
+                    "img_reward.png",
+                    threshold=0.7
+                )
+
+                if reward_detected:
+                    # 같은 보상 화면이 여러 프레임 잡혀도 한 판만 카운트.
+                    if not reward_latched:
+                        reward_latched = True
+
+                        self.log_msg(
+                            "⚡ [감지] 경기 보상 내역 -> Space 1회 입력"
+                        )
+                        pydirectinput.press("space")
+
+                        self.current_match += 1
+                        self.after(0, self.update_progress_ui)
+
+                        self.log_msg(
+                            f"★ 1판 완료! 현재 기록: "
+                            f"{self.current_match}/{self.target_match}판"
+                        )
+
+                        if self.current_match >= self.target_match:
+                            self.log_msg(
+                                "🎉 목표 판수를 모두 달성했습니다! 매크로 종료."
+                            )
+                            self.after(
+                                0,
+                                lambda rid=run_id: self.stop_macro(rid)
+                            )
+                            break
+                    else:
+                        # 이미 카운트한 보상 화면이면 전환만 유도.
+                        pydirectinput.press("space")
+
+                    time.sleep(1.0)
+                    continue
+
+                # 3. 메인 로비가 확인되면 다음 경기용으로 보상 latch 해제.
+                if self.find_image(
+                    screen_gray,
+                    "img_main.png",
+                    threshold=0.7
+                ):
+                    reward_latched = False
+
+                    if self.current_match >= self.target_match:
+                        self.log_msg(
+                            "목표 판수 달성 상태입니다. 정지합니다."
+                        )
+                        self.after(
+                            0,
+                            lambda rid=run_id: self.stop_macro(rid)
+                        )
+                        break
+
+                    self.log_msg(
+                        "⚡ [감지] 메인 로비 화면 -> 경기 진입 (Space)"
+                    )
+                    pydirectinput.press("space")
+                    time.sleep(2.0)
+                    continue
+
+                # 4. 일반 경기 진행
+                now = time.time()
+                if now - last_key_time >= 1.0:
+                    pydirectinput.press("space")
+                    time.sleep(0.05)
+                    pydirectinput.press("s")
+                    last_key_time = now
+
+                time.sleep(0.1)
+
+            except Exception as e:
+                # 오류를 완전히 숨기지 않고 5초에 한 번만 로그.
+                now = time.time()
+                if now - last_error_log >= 5.0:
+                    last_error_log = now
+                    self.log_msg(
+                        f"⚠ 매크로 처리 오류: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                time.sleep(0.2)
+
+    def on_close(self):
+        self._save_run_settings()
+        self.running = False
+        self.macro_run_id += 1
+        self.hotkey_thread_running = False
+
+        if self.shutdown_timer is not None:
+            try:
+                self.shutdown_timer.cancel()
+            except Exception:
+                pass
+            self.shutdown_timer = None
+
+        if self.shutdown_countdown_job is not None:
+            try:
+                self.after_cancel(self.shutdown_countdown_job)
+            except Exception:
+                pass
+            self.shutdown_countdown_job = None
+
+        username = self.username
+        self.username = None
+        self.db_mgr.current_username = None
+        self.db_mgr.admin_session = False
+
+        if username:
+            threading.Thread(
+                target=lambda: self.db_mgr._rpc(
+                    "logout_user",
+                    {"p_username": username},
+                    timeout=2
+                ),
+                daemon=True
+            ).start()
+
+        self.destroy()
+
+
+if __name__ == "__main__":
+    try:
+        ensure_ui_fonts()  # fonts 폴더의 폰트 등록 (없으면 Pretendard를 처음 한 번만 내려받음)
+    except Exception:
+        pass
+    app = MacroApp()
+    app.protocol("WM_DELETE_WINDOW", app.on_close)
+    app.mainloop()
